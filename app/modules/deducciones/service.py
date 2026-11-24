@@ -1,5 +1,6 @@
 import datetime
 from collections import defaultdict
+from contextvars import ContextVar
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import List, Optional
 
@@ -827,6 +828,16 @@ def _a_item_historial(
     )
 
 
+def _monto_visible():
+    """Lo que el panel muestra y suma de cada deducción: el SALDO si todavía se debe (pendiente o en pago:
+    una cuota de 10.000 con 8.000 cobrados debe 2.000), el importe de la cuota si ya no se debe nada.
+    Es la misma cuenta del sistema anterior (`deducciones.adeudado` = saldo de la cuota)."""
+    return case(
+        (Deduccion.estado.in_(("pendiente", "en_pago")), Deduccion.calculado_total - Deduccion.monto_aplicado),
+        else_=Deduccion.calculado_total,
+    )
+
+
 def _solo_aplicadas(estado: Optional[str]) -> bool:
     return bool(estado) and {e.strip() for e in estado.split(",") if e.strip()} == {"aplicado"}
 
@@ -908,7 +919,7 @@ async def get_historial_deducciones(
     filtros = await _filtros_historial(db, estado=estado, solo_en_pago=solo_en_pago, **comunes)
 
     total, monto_total = (await db.execute(
-        select(func.count(Deduccion.id), func.coalesce(func.sum(Deduccion.calculado_total), 0)).where(*filtros)
+        select(func.count(Deduccion.id), func.coalesce(func.sum(_monto_visible()), 0)).where(*filtros)
     )).one()
 
     rows = (await db.execute(
@@ -920,7 +931,7 @@ async def get_historial_deducciones(
     filtros_conteo = await _filtros_historial(db, **comunes)
     estado_visible = case((_condicion_vencida(), "vencida"), else_=Deduccion.estado)
     conteo_rows = (await db.execute(
-        select(estado_visible.label("est"), func.count(Deduccion.id), func.coalesce(func.sum(Deduccion.calculado_total), 0))
+        select(estado_visible.label("est"), func.count(Deduccion.id), func.coalesce(func.sum(_monto_visible()), 0))
         .where(*filtros_conteo)
         .group_by(estado_visible)
     )).all()
@@ -1117,40 +1128,54 @@ async def cambiar_estado_item(db: AsyncSession, id: int, nuevo_estado: str) -> D
 
     # Side effects por transición
     if nuevo_estado == "aplicado":
-        # Crear o actualizar DeduccionAplicacion sin pago_id (cobro en caja / manual).
+        # Cobro en caja / manual (DeduccionAplicacion sin pago_id) por lo que FALTA cobrar, no por el total:
+        # si una parte ya se cobró (en un pago o en el sistema anterior) el ledger contaría esa plata dos veces
+        # (igual que pagar_deduccion, diagnóstico M8).
         # ON DUPLICATE KEY no funciona para NULL en MySQL — verificamos explícitamente.
-        existing_apl = await db.scalar(
-            select(DeduccionAplicacion.id).where(
-                DeduccionAplicacion.deduccion_id == ded.id,
-                DeduccionAplicacion.pago_id.is_(None),
+        saldo = max(ded.calculado_total - ded.monto_aplicado, Decimal("0"))
+        if saldo > Decimal("0"):
+            existing_apl = await db.scalar(
+                select(DeduccionAplicacion.id).where(
+                    DeduccionAplicacion.deduccion_id == ded.id,
+                    DeduccionAplicacion.pago_id.is_(None),
+                )
             )
-        )
-        if existing_apl:
-            await db.execute(
-                update(DeduccionAplicacion)
-                .where(DeduccionAplicacion.id == existing_apl)
-                .values(aplicado=ded.calculado_total)
-            )
-        else:
-            db.add(DeduccionAplicacion(
-                pago_id=None,
-                deduccion_id=ded.id,
-                aplicado=ded.calculado_total,
-            ))
-        ded.monto_aplicado = ded.calculado_total
+            if existing_apl:
+                await db.execute(
+                    update(DeduccionAplicacion)
+                    .where(DeduccionAplicacion.id == existing_apl)
+                    .values(aplicado=DeduccionAplicacion.aplicado + saldo)
+                )
+            else:
+                db.add(DeduccionAplicacion(
+                    pago_id=None,
+                    deduccion_id=ded.id,
+                    aplicado=saldo,
+                ))
+            ded.monto_aplicado = ded.calculado_total
         if db_actual == "en_pago":
             ded.generado_en_pago_id = None
             pago_a_actualizar = await _get_open_pago(db)
 
     elif db_actual == "aplicado" and nuevo_estado == "pendiente":
-        # Revertir cobro en caja
+        # Revertir SOLO el cobro en caja. Lo que se descontó en un pago (o viene cobrado del sistema anterior) no
+        # se revierte desde acá: antes se ponía monto_aplicado en 0 con esos cobros vivos y la cuota volvía a
+        # figurar como deuda ENTERA (ledger roto: monto_aplicado distinto de la suma de sus aplicaciones).
+        caja = Decimal(str(await db.scalar(
+            select(func.coalesce(func.sum(DeduccionAplicacion.aplicado), 0)).where(
+                DeduccionAplicacion.deduccion_id == ded.id,
+                DeduccionAplicacion.pago_id.is_(None),
+            )
+        ) or 0))
+        if caja <= Decimal("0"):
+            raise ValueError("cobrada_en_pago")
         await db.execute(
             delete(DeduccionAplicacion).where(
                 DeduccionAplicacion.deduccion_id == ded.id,
                 DeduccionAplicacion.pago_id.is_(None),
             )
         )
-        ded.monto_aplicado = Decimal("0.00")
+        ded.monto_aplicado = max(ded.monto_aplicado - caja, Decimal("0.00"))
 
     elif nuevo_estado == "en_pago":
         pago = await _get_open_pago(db)
@@ -1372,6 +1397,12 @@ async def _persistir_aplicaciones(
     return len([ded_id for ded_id, _ in monto_aplicado_delta if ded_id in pendientes_set])
 
 
+# Ids de las deducciones que estaban en el pago al empezar el cierre. Las que no alcanzaron a cobrarse vuelven a
+# «pendiente» sin dejar rastro de que estuvieron en el pago; el recibo las lista igual (cobrado 0), como el sistema
+# anterior, y para eso las lee de acá. Vive solo durante la petición de cierre.
+DEDUCCIONES_EN_PAGO_AL_CIERRE: ContextVar[Optional[frozenset]] = ContextVar("deducciones_en_pago_al_cierre", default=None)
+
+
 async def aplicar_deducciones_al_cierre(db: AsyncSession, pago_id: int) -> dict:
     """
     Se llama al cerrar el pago. Procesa todas las Deduccion en estado 'en_pago'.
@@ -1388,6 +1419,8 @@ async def aplicar_deducciones_al_cierre(db: AsyncSession, pago_id: int) -> dict:
             select(Deduccion).where(Deduccion.estado == "en_pago")
         )
     ).scalars().all()
+
+    DEDUCCIONES_EN_PAGO_AL_CIERRE.set(frozenset(d.id for d in deds))
 
     if not deds:
         return {"pago_id": pago_id, "aplicadas": 0, "pendientes": 0, "parciales": 0, "total_aplicado": "0.00"}

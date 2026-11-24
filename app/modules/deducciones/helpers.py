@@ -608,6 +608,8 @@ _ERRORES_ITEM = {
     "no_pago_abierto":        (409, "No hay pago abierto al que asignar"),
     "no_editable:aplicado":   (409, "El ítem ya fue aplicado y no puede modificarse"),
     "no_editable:cancelado":  (409, "El ítem está cancelado y no puede modificarse"),
+    "cobrada_en_pago":        (409, "Esta deducción se cobró en un pago (o viene cobrada del sistema anterior), no por caja: "
+                                    "no se puede volver a pendiente. Para corregirla, cargá una deducción nueva."),
 }
 
 

@@ -48,6 +48,8 @@ class AjusteCreate(BaseModel):
     # % de este ítem que se paga (entre 0,01 y 200; 100 = todo; si no se manda, 100). Vale para lotes con y sin
     # factura. Al pasar el lote al pago el ítem se multiplica por él; NO se toma el de la factura.
     porcentaje_pago: Optional[Decimal] = None
+    # El usuario ya vio el aviso de que el débito supera el importe de la prestación y quiere cargarlo igual.
+    confirmar_exceso: bool = False
 
 
 class PrestacionCMCSearchRow(BaseModel):
@@ -68,6 +70,10 @@ class PrestacionCMCSearchRow(BaseModel):
     cod_obr: str
     # Débitos menos créditos ya cargados sobre esta prestación (en cualquier lote).
     ya_debitado: Decimal = Decimal("0")
+    # Con qué se precarga el débito: lo facturado (con cantidad, sesión, coseguro y ayudante), que suma
+    # importe_total. `honorarios`, `gastos` y `ayudante` de arriba son el valor de una unidad.
+    precarga_honorarios: Decimal
+    precarga_gastos: Decimal
 
 
 class AjusteUpdate(BaseModel):
@@ -77,6 +83,7 @@ class AjusteUpdate(BaseModel):
     observacion: Optional[str] = None
     # Ver AjusteCreate.
     porcentaje_pago: Optional[Decimal] = None
+    confirmar_exceso: bool = False
 
 
 class AjusteRead(BaseModel):

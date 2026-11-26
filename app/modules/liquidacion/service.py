@@ -177,6 +177,33 @@ async def _aplicar_porcentaje_a_ajustes(db: AsyncSession, porcentaje: Decimal, f
     ), {**params, "p": str(porcentaje)})
 
 
+async def recalcular_totales_de_lotes(db: AsyncSession, lote_ids) -> None:
+    """Deja `total_debitos` y `total_creditos` de cada lote igual a la suma de sus ajustes ahora. Se llama cada vez que
+    cambia el IMPORTE de los ajustes sin pasar por cargar o editar un ítem: al aplicarse o restaurarse el porcentaje de
+    pago de un ítem. Si no, el encabezado, el listado y la vista previa mostraban lo cargado mientras el pago tomaba
+    lo pagado (H-005). Sólo hace flush."""
+    ids = sorted({int(i) for i in lote_ids})
+    if not ids:
+        return
+    sumas = {
+        int(lid): (Decimal(str(d or 0)), Decimal(str(c or 0)))
+        for lid, d, c in (await db.execute(
+            select(
+                Ajuste.lote_id,
+                func.sum(case((Ajuste.tipo == "d", Ajuste.honorarios + Ajuste.gastos), else_=0)),
+                func.sum(case((Ajuste.tipo == "c", Ajuste.honorarios + Ajuste.gastos), else_=0)),
+            ).where(Ajuste.lote_id.in_(ids)).group_by(Ajuste.lote_id)
+        )).all()
+    }
+    for lote in (await db.execute(
+        select(LoteAjuste).where(LoteAjuste.id.in_(ids)).execution_options(populate_existing=True)
+    )).scalars().all():
+        deb, cred = sumas.get(lote.id, (Decimal("0"), Decimal("0")))
+        lote.total_debitos = deb
+        lote.total_creditos = cred
+    await db.flush()
+
+
 async def restaurar_ajustes_facturados(
     db: AsyncSession, *, pago_id: Optional[int] = None, lote_id: Optional[int] = None, factura_id: Optional[int] = None,
 ) -> None:
@@ -199,6 +226,16 @@ async def restaurar_ajustes_facturados(
         "    a.honorarios_facturado = NULL, a.gastos_facturado = NULL "
         f"WHERE {' AND '.join(filtros)}"
     ), params)
+    # Los lotes afectados vuelven a mostrar lo cargado (ver recalcular_totales_de_lotes).
+    cond = []
+    if lote_id is not None:
+        cond.append(LoteAjuste.id == lote_id)
+    if pago_id is not None:
+        cond.append(LoteAjuste.pago_id == pago_id)
+    if factura_id is not None:
+        cond.append(LoteAjuste.factura_id == factura_id)
+    if cond:
+        await recalcular_totales_de_lotes(db, (await db.execute(select(LoteAjuste.id).where(*cond))).scalars().all())
 
 
 async def aplicar_porcentaje_pago(db: AsyncSession, liq: Liquidacion, porcentaje) -> list[int]:
@@ -237,7 +274,7 @@ async def aplicar_porcentaje_a_lote(db: AsyncSession, lote: LoteAjuste) -> None:
                 db, Decimal(p), "l.id = :lote AND a.porcentaje_pago = CAST(:ap AS DECIMAL(6,2))",
                 {"lote": lote.id, "ap": str(Decimal(p))},
             )
-    await db.flush()
+    await recalcular_totales_de_lotes(db, [lote.id])
 
 
 async def porcentaje_pago_sugerido(db: AsyncSession, obra_social_id: int) -> Decimal:

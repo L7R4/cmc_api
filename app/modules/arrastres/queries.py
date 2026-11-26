@@ -93,39 +93,46 @@ async def arrastres_por_medico_en_pago(db: AsyncSession, pago_id: int) -> dict[i
     return {int(m): Decimal(t or 0) for m, t in rows if Decimal(t or 0) > 0}
 
 
-async def detalle_arrastres_medico(db: AsyncSession, pago_id: int, medico_id: int) -> list[dict]:
-    """Las deudas que se restan a un médico en el pago, una por fila: para el recibo y la vista previa."""
+async def detalle_arrastres_por_medico(
+    db: AsyncSession, pago_id: int, medico_ids: Optional[set[int]] = None
+) -> dict[int, list[dict]]:
+    """Las deudas que se restan a cada médico en el pago (una fila por deuda), de una sola vez: {medico_id: [...]}.
+    Con `medico_ids` sólo los de esos médicos."""
     pago = await db.get(Pago, pago_id)
     concepto_id = await concepto_arrastre_id(db)
     if pago is None or concepto_id is None:
-        return []
+        return {}
 
     if pago.estado == "A":
-        rows = (await db.execute(
-            select(Deduccion.id, Deduccion.mes_aplicar, Deduccion.anio_aplicar, Deduccion.calculado_total - Deduccion.monto_aplicado)
-            .where(_condicion_pendiente(concepto_id, pago), Deduccion.medico_id == medico_id)
-            .order_by(Deduccion.anio_aplicar, Deduccion.mes_aplicar, Deduccion.id)
-        )).all()
+        stmt = (
+            select(Deduccion.medico_id, Deduccion.id, Deduccion.mes_aplicar, Deduccion.anio_aplicar,
+                   Deduccion.calculado_total - Deduccion.monto_aplicado)
+            .where(_condicion_pendiente(concepto_id, pago))
+        )
     else:
-        rows = (await db.execute(
-            select(Deduccion.id, Deduccion.mes_aplicar, Deduccion.anio_aplicar, DeduccionAplicacion.aplicado)
+        stmt = (
+            select(Deduccion.medico_id, Deduccion.id, Deduccion.mes_aplicar, Deduccion.anio_aplicar, DeduccionAplicacion.aplicado)
             .select_from(DeduccionAplicacion)
             .join(Deduccion, Deduccion.id == DeduccionAplicacion.deduccion_id)
-            .where(
-                DeduccionAplicacion.pago_id == pago_id,
-                Deduccion.descuento_id == concepto_id,
-                Deduccion.medico_id == medico_id,
-            )
-            .order_by(Deduccion.anio_aplicar, Deduccion.mes_aplicar, Deduccion.id)
-        )).all()
-    return [
-        {
+            .where(DeduccionAplicacion.pago_id == pago_id, Deduccion.descuento_id == concepto_id)
+        )
+    if medico_ids is not None:
+        stmt = stmt.where(Deduccion.medico_id.in_(medico_ids))
+    rows = (await db.execute(stmt.order_by(Deduccion.anio_aplicar, Deduccion.mes_aplicar, Deduccion.id))).all()
+
+    out: dict[int, list[dict]] = {}
+    for med, i, m, a, t in rows:
+        out.setdefault(int(med), []).append({
             "deduccion_id": int(i),
             "periodo": f"{int(m):02d}/{a}" if m and a else "",
             "total": float(Decimal(t or 0).quantize(TWOPLACES)),
-        }
-        for i, m, a, t in rows
-    ]
+        })
+    return out
+
+
+async def detalle_arrastres_medico(db: AsyncSession, pago_id: int, medico_id: int) -> list[dict]:
+    """Las deudas que se restan a un médico en el pago, una por fila: para el recibo y la vista previa."""
+    return (await detalle_arrastres_por_medico(db, pago_id, {medico_id})).get(medico_id, [])
 
 
 async def consumir_arrastres_al_cierre(db: AsyncSession, pago: Pago) -> dict:

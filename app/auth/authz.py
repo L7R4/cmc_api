@@ -424,6 +424,10 @@ SCOPES_POR_RUTA: dict[tuple[str, str], Scope | tuple[Scope, ...] | _Marca] = {
     ("DELETE", "/api/liquidacion/liquidaciones_por_os/{liquidacion_id}"): Scope.LIQUIDACION_ELIMINAR,
     ("GET", "/api/liquidacion/liquidaciones_por_os/{liquidacion_id}/detalles"): Scope.LIQUIDACION_LEER,
     ("GET", "/api/liquidacion/liquidaciones_por_os/{liquidacion_id}/detalles_vista"): Scope.LIQUIDACION_LEER,
+    # El médico ve sus recibos EMITIDOS: el handler filtra por el `uid` del token y no acepta un médico por parámetro.
+    # Es el único uso de `liquidacion:leer_propio`; el rol admin no lo tiene, el Colegio usa las rutas de recibo:leer.
+    ("GET", "/api/liquidacion/mis-recibos"): Scope.LIQUIDACION_LEER_PROPIO,
+    ("GET", "/api/liquidacion/mis-recibos/{recibo_id}"): Scope.LIQUIDACION_LEER_PROPIO,
     ("GET", "/api/liquidacion/recibos/{recibo_id}"): Scope.RECIBO_LEER,
     ("GET", "/api/liquidacion/recibos/{recibo_id}/detalle"): Scope.RECIBO_LEER,
 
@@ -477,6 +481,7 @@ SCOPES_POR_RUTA: dict[tuple[str, str], Scope | tuple[Scope, ...] | _Marca] = {
     ("GET", "/api/deducciones/por_pago/{pago_id}"): Scope.DEDUCCION_LEER,
     ("GET", "/api/deducciones/por_pago/{pago_id}/aplicadas"): Scope.DEDUCCION_LEER,
     ("GET", "/api/deducciones/{id}"): Scope.DEDUCCION_LEER,
+    ("GET", "/api/deducciones/{id}/cobros"): Scope.DEDUCCION_LEER,
     ("PATCH", "/api/deducciones/{id}"): Scope.DEDUCCION_EDITAR,
     ("DELETE", "/api/deducciones/{id}"): Scope.DEDUCCION_ELIMINAR,
     ("POST", "/api/deducciones/{id}/pagar"): Scope.DEDUCCION_APLICAR,

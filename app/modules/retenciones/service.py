@@ -11,6 +11,11 @@ asignado al concepto 300 que participa del pago:
   cierre cobra con prioridad, como las contribuciones. Si da cero no hay deducción: así la
   vista previa no se llena de renglones en $0.
 
+El contribuyente es el CUIT: los socios asignados que comparten un CUIT válido acumulan su base del mes
+en una sola escala y la retención del pago se reparte entre ellos según lo que cobra cada uno (ver
+`calculo.py`). En su fila, `base_mes`, `retencion_mes` y `retenido_otros_pagos` son los del CUIT completo;
+`base_pago` y `retencion_pago`, los del socio. Para volver al cálculo por socio, `ACUMULAR_POR_CUIT = False`.
+
 Si el operador quitó la deducción (cancelada/eliminada), no vuelve y la fila registra que en
 este pago no se retuvo nada: el próximo pago del mes retiene lo que falte.
 Al cerrar el pago la fila queda fija; al reabrirlo se vuelve a calcular.
@@ -41,11 +46,17 @@ from app.modules.retenciones.calculo import (
     CERO,
     Escala,
     Tramo,
+    cuit_de_agrupacion,
+    repartir_en_centavos,
     retencion_del_pago,
     tipo_sujeto,
 )
 
 ESTADOS_PAGO_CERRADO = ("C", "P")
+
+# Acumular por CUIT (el contribuyente) en vez de por socio. El sistema anterior lo hacía por socio; pasar a CUIT
+# se hizo a pedido, a la espera de que el contador lo confirme. Con False vuelve a ser por socio.
+ACUMULAR_POR_CUIT = True
 
 
 async def concepto_ganancias(db: AsyncSession) -> Optional[Conceptos]:
@@ -75,29 +86,37 @@ async def escala_vigente(db: AsyncSession, tipo: str, fecha: datetime.date) -> O
 
 
 async def _acumulado_otros_pagos(
-    db: AsyncSession, pago: Pago, medicos: set[int]
-) -> dict[int, tuple[Decimal, Decimal]]:
-    """{medico_id: (base, retenido)} de los otros pagos CERRADOS del mismo mes (como el sistema
-    anterior: un pago abierto todavía puede cambiar, no cuenta)."""
-    if not medicos:
-        return {}
+    db: AsyncSession, pago: Pago
+) -> tuple[dict[int, tuple[Decimal, Decimal]], dict[str, tuple[Decimal, Decimal]]]:
+    """({medico_id: (base, retenido)}, {cuit: (base, retenido)}) de los otros pagos CERRADOS del mismo mes (como
+    el sistema anterior: un pago abierto todavía puede cambiar, no cuenta). El segundo junta a todos los socios
+    que comparten un CUIT válido."""
     rows = (await db.execute(
         select(
             RetencionGanancias.medico_id,
+            ListadoMedico.CUIT,
             func.coalesce(func.sum(RetencionGanancias.base_pago), 0),
             func.coalesce(func.sum(RetencionGanancias.retencion_pago), 0),
         )
         .join(Pago, Pago.id == RetencionGanancias.pago_id)
+        .join(ListadoMedico, ListadoMedico.ID == RetencionGanancias.medico_id)
         .where(
             RetencionGanancias.mes == pago.mes,
             RetencionGanancias.anio == pago.anio,
             RetencionGanancias.pago_id != pago.id,
             Pago.estado.in_(ESTADOS_PAGO_CERRADO),
-            RetencionGanancias.medico_id.in_(medicos),
         )
-        .group_by(RetencionGanancias.medico_id)
+        .group_by(RetencionGanancias.medico_id, ListadoMedico.CUIT)
     )).all()
-    return {int(m): (Decimal(b), Decimal(r)) for m, b, r in rows}
+    por_medico: dict[int, tuple[Decimal, Decimal]] = {}
+    por_cuit: dict[str, tuple[Decimal, Decimal]] = {}
+    for m, cuit, b, r in rows:
+        por_medico[int(m)] = (Decimal(b), Decimal(r))
+        clave = cuit_de_agrupacion(cuit)
+        if clave is not None:
+            base, ret = por_cuit.get(clave, (CERO, CERO))
+            por_cuit[clave] = (base + Decimal(b), ret + Decimal(r))
+    return por_medico, por_cuit
 
 
 async def recalcular_retencion_ganancias(db: AsyncSession, pago: Pago) -> dict:
@@ -135,7 +154,7 @@ async def recalcular_retencion_ganancias(db: AsyncSession, pago: Pago) -> dict:
     )).scalars().all():
         deds.setdefault(d.medico_id, d)
 
-    otros = await _acumulado_otros_pagos(db, pago, alcanzados)
+    otros_medico, otros_cuit = await _acumulado_otros_pagos(db, pago)
     sujetos = {
         m: (cuit, bool(org))
         for m, cuit, org in (await db.execute(
@@ -149,10 +168,18 @@ async def recalcular_retencion_ganancias(db: AsyncSession, pago: Pago) -> dict:
     con_retencion = 0
     total = CERO
 
+    # La cuenta se hace por contribuyente: los socios con el mismo CUIT válido forman un grupo; el resto, uno cada uno.
+    grupos: dict[object, list[int]] = defaultdict(list)
     for medico_id in sorted(alcanzados):
-        base = bases[medico_id]
-        cuit, es_org = sujetos.get(medico_id, (None, False))
-        tipo = tipo_sujeto(cuit, es_org)
+        cuit, _ = sujetos.get(medico_id, (None, False))
+        clave = cuit_de_agrupacion(cuit) if ACUMULAR_POR_CUIT else None
+        grupos[clave if clave is not None else ("socio", medico_id)].append(medico_id)
+
+    cuentas: dict[int, tuple] = {}  # medico_id -> (tipo, escala, base_mes, retencion_mes, retenido_otros, le toca en este pago)
+    for clave, miembros in grupos.items():
+        por_cuit = isinstance(clave, str)
+        cuit = clave if por_cuit else sujetos.get(miembros[0], (None, False))[0]
+        tipo = tipo_sujeto(cuit, any(sujetos.get(m, (None, False))[1] for m in miembros))
         if tipo not in escalas:
             escala = await escala_vigente(db, tipo, fecha)
             if escala is None:
@@ -164,9 +191,19 @@ async def recalcular_retencion_ganancias(db: AsyncSession, pago: Pago) -> dict:
             escalas[tipo] = escala
         escala = escalas[tipo]
 
-        base_otros, retenido_otros = otros.get(medico_id, (CERO, CERO))
-        base_mes = base_otros + base["importe"]
-        retencion_mes, en_este_pago = retencion_del_pago(base_mes, retenido_otros, escala)
+        base_otros, retenido_otros = otros_cuit.get(clave, (CERO, CERO)) if por_cuit else otros_medico.get(miembros[0], (CERO, CERO))
+        base_mes = base_otros + sum((bases[m]["importe"] for m in miembros), CERO)
+        retencion_mes, del_grupo = retencion_del_pago(base_mes, retenido_otros, escala)
+        partes = (
+            repartir_en_centavos(del_grupo, {m: bases[m]["importe"] for m in miembros})
+            if len(miembros) > 1 else {miembros[0]: del_grupo}
+        )
+        for m in miembros:
+            cuentas[m] = (tipo, escala, base_mes, retencion_mes, retenido_otros, partes[m])
+
+    for medico_id in sorted(alcanzados):
+        base = bases[medico_id]
+        tipo, escala, base_mes, retencion_mes, retenido_otros, en_este_pago = cuentas[medico_id]
 
         ded = deds.get(medico_id)
         if ded is not None and ded.estado in ("cancelado", "eliminado"):

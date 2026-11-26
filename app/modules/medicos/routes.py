@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import and_, case, delete, desc, func, literal, select, or_, cast, String, Integer, text, update
 
 from app.modules.medicos import auditoria
-from app.modules.medicos.busqueda import criterio_socio
+from app.modules.medicos.busqueda import criterio_socio, criterio_tabla_socios
 from sqlalchemy import case, delete, desc, func, literal, select, or_, cast, String, Integer, update
 from app.auth import sessions
 from app.auth.deps import get_current_user, get_current_user_with_scopes_and_role, require_scope
@@ -259,7 +259,7 @@ async def listar_medicos_full(
     db: AsyncSession = Depends(get_db),
     skip: int = Query(0, ge=0),
     limit: Optional[int] = Query(None, ge=1),
-    q: Optional[str] = Query(None, description="Búsqueda full-text sobre nombre, nro_socio, matricula_prov, documento"),
+    q: Optional[str] = Query(None, description="Busca en nro_socio, matricula_prov, nombre y documento, con ese orden de prioridad y exacto > empieza con > contiene"),
     estado: Optional[Literal["todos", "activos", "inactivos"]] = Query(None),
     tiene_malapraxis: Optional[bool] = Query(None, description="True = tiene malapraxis cargada, False = sin malapraxis"),
     malapraxis_vencida: Optional[bool] = Query(None),
@@ -289,28 +289,15 @@ async def listar_medicos_full(
 
     filters = []
 
-    # Orden final: siempre alfabético descendente por nombre. Si `q` es numérico,
-    # antepone un criterio de prioridad — matrícula matcheada primero, nro_socio
-    # después — para que buscar "1234" no mezcle al azar un médico por matrícula
-    # con otro que solo coincide por nro_socio.
-    order_criteria = []
-    q_stripped = q.strip() if q else ""
-    if q_stripped:
-        like = f"%{q_stripped}%"
-        filters.append(or_(
-            ListadoMedico.NOMBRE.ilike(like),
-            cast(ListadoMedico.NRO_SOCIO, String).ilike(like),
-            cast(ListadoMedico.MATRICULA_PROV, String).ilike(like),
-            cast(ListadoMedico.DOCUMENTO, String).ilike(like),
-        ))
-        if q_stripped.isdigit():
-            prioridad = case(
-                (cast(ListadoMedico.MATRICULA_PROV, String).ilike(like), 0),
-                (cast(ListadoMedico.NRO_SOCIO, String).ilike(like), 1),
-                else_=2,
-            )
-            order_criteria.append(prioridad.asc())
-    order_criteria.append(ListadoMedico.NOMBRE.desc())
+    # Con `q`, el mismo criterio de prioridad que el buscador de socio de la carga de prestaciones: Nº de socio >
+    # matrícula > nombre > documento y, en cada campo, exacto > empieza con > contiene (ver `criterio_tabla_socios`).
+    # Sin `q` (o con él, a igual puntaje) el orden es alfabético ascendente y por ID, para paginar sin repetir filas.
+    criterio = criterio_tabla_socios(q)
+    if criterio is not None:
+        filters.append(criterio.condicion)
+        order_criteria = criterio.orden
+    else:
+        order_criteria = [ListadoMedico.NOMBRE.asc(), ListadoMedico.ID.asc()]
 
     if estado:
         if estado == "activos":

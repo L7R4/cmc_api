@@ -2,6 +2,7 @@
 Servicios para el módulo de Pagos.
 """
 import datetime
+from collections import defaultdict
 from decimal import Decimal
 from typing import Optional
 
@@ -14,14 +15,14 @@ from app.modules.adelantos.queries import ESTADOS_EN_PAGO, total_adelantos_del_p
 from app.modules.arrastres.queries import (
     arrastres_por_medico_en_pago,
     concepto_arrastre_id,
-    detalle_arrastres_medico,
+    detalle_arrastres_por_medico,
 )
 from app.modules.compensaciones.queries import (
     ESTADOS_EN_PAGO as COMP_EN_PAGO,
     leyenda_recibo,
     totales_compensaciones_del_pago,
 )
-from app.modules.deducciones.helpers import _medicos_en_pago
+from app.modules.deducciones.helpers import _disponible_por_medico_en_pago, _medicos_en_pago
 from app.modules.deducciones.service import DEDUCCIONES_EN_PAGO_AL_CIERRE
 from app.db.models import (
     Ajuste,
@@ -131,21 +132,28 @@ async def recalcular_totales_pago(db: AsyncSession, pago_id: int) -> dict:
     # «Monto negativo próximo mes» (igual que el sistema anterior): lo que los médicos con reconocido negativo
     # (les debitaron más de lo que produjeron) dejan como deuda para el pago siguiente. En el neto de cada médico
     # esos casos valen $0, así que el total a pagar es el neto de arriba MÁS ese monto. Sólo se conoce cuando
-    # el pago está cerrado (los resúmenes por médico quedan guardados al cerrar).
+    # el pago está cerrado (los resúmenes por médico quedan guardados al cerrar). Con el pago abierto se
+    # proyecta con el mismo reconocido por médico que usan las deducciones (bruto − débitos + créditos +
+    # compensaciones − arrastre), para que el total a pagar no cambie de golpe al cerrar (H-002).
     total_negativo = Decimal("0")
     total_a_pagar = total_neto
     total_arrastres_cobrado = total_arrastres
-    if pago and pago.estado in ("C", "P"):
-        neg = (await db.execute(
-            select(func.coalesce(func.sum(-PagoMedico.reconocido), 0))
-            .where(PagoMedico.pago_id == pago_id, PagoMedico.reconocido < 0)
-        )).scalar_one()
+    if pago and pago.estado in ("A", "C", "P"):
+        if pago.estado == "A":
+            reconocido_por_medico = await _disponible_por_medico_en_pago(db, pago_id)
+            neg = sum((-r for r in reconocido_por_medico.values() if r < 0), Decimal("0"))
+        else:
+            neg = (await db.execute(
+                select(func.coalesce(func.sum(-PagoMedico.reconocido), 0))
+                .where(PagoMedico.pago_id == pago_id, PagoMedico.reconocido < 0)
+            )).scalar_one()
         total_negativo = _to_dec(neg).quantize(Decimal("0.01"))
         total_a_pagar = (total_neto + total_negativo).quantize(Decimal("0.01"))
         # Del saldo arrastrado que entró, lo que vuelve al mes siguiente como monto negativo no se cobra en este pago:
         # lo cobrado de verdad es la diferencia (médicos que lo pagaron con lo que produjeron este mes).
         total_arrastres_cobrado = (total_arrastres - total_negativo).quantize(Decimal("0.01"))
 
+    if pago and pago.estado in ("C", "P"):
         # Pago histórico traído del sistema anterior: sólo tiene el resumen por médico (sin facturas, lotes
         # ni aplicaciones). Los totales salen de esos resúmenes en vez de quedar en cero.
         sin_liquidaciones = total_bruto == 0 and total_debitos_os == 0 and total_creditos == 0
@@ -517,42 +525,44 @@ async def vista_previa_pago(db: AsyncSession, pago_id: int) -> dict:
 
 
 # ================================================
-# Refrescar detalle de un médico en un pago
+# Datos de los médicos de un pago, de una sola vez
 # ================================================
-async def refrescar_detalle_medico(
-    db: AsyncSession,
-    pago_id: int,
-    medico_db_id: int,
-    pago: Optional[Pago] = None,
-    guardar: bool = True,
-) -> dict:
+class _CtxPago:
     """
-    Recalcula y persiste PagoMedico + Recibo para un médico en un pago.
-    Con `guardar=False` sólo calcula y devuelve (lo usa la consulta de lectura).
-    Devuelve {medico_db_id: {info_medico, resumen, detalle}}.
-
-    Nota: medico_db_id es ListadoMedico.ID (PK interna), no NRO_SOCIO.
+    Lo que necesita el resumen de varios médicos de un pago, leído con UNA consulta por tema y agrupado por médico
+    (antes eran ~10 consultas por médico: con 646 socios, más de 6.000 idas a la base). Con un solo médico se arma
+    igual, con ese médico: hay una sola versión de cada consulta.
     """
-    if pago is None:
-        pago = await db.get(Pago, pago_id)
-        if not pago:
-            raise HTTPException(404, "Pago no encontrado")
+    def __init__(self) -> None:
+        self.medicos: dict[int, ListadoMedico] = {}
+        self.liq: dict[int, list] = defaultdict(list)
+        self.ajustes: dict[int, list] = defaultdict(list)
+        self.adelantos: dict[int, list] = defaultdict(list)
+        self.compensaciones: dict[int, list] = defaultdict(list)
+        self.arrastres: dict[int, list] = {}
+        self.deducciones: dict[int, list] = defaultdict(list)   # por quien paga (el pagador, si lo hay)
+        self.titulares: dict[int, dict] = {}
+        self.cobrado_antes: dict[int, Decimal] = {}
+        self.resumenes: dict[int, PagoMedico] = {}
 
-    medico = await db.get(ListadoMedico, medico_db_id)
-    if not medico:
-        raise HTTPException(404, f"Médico ID {medico_db_id} no encontrado")
 
-    info_medico = {
-        "id": medico.ID,
-        "nro_socio": medico.NRO_SOCIO,
-        "matricula": medico.MATRICULA_PROV,
-        "nombre": medico.NOMBRE,
+async def _precargar_ctx(
+    db: AsyncSession, pago_id: int, pago: Pago, medico_ids: set[int], con_resumenes: bool = True
+) -> _CtxPago:
+    ctx = _CtxPago()
+    ids = list(medico_ids)
+    if not ids:
+        return ctx
+
+    ctx.medicos = {
+        m.ID: m for m in (await db.execute(select(ListadoMedico).where(ListadoMedico.ID.in_(ids)))).scalars().all()
     }
 
-    # ── 1. Liquidaciones donde participó el médico ────────────────────────────
+    # ── 1. Liquidaciones donde participó cada médico ──────────────────────────
     # DetalleLiquidacion.medico_id == listado_medico.ID
-    liq_rows = (await db.execute(
+    for r in (await db.execute(
         select(
+            DetalleLiquidacion.medico_id.label("medico_id"),
             Liquidacion.id.label("liq_id"),
             Liquidacion.obra_social_id,
             Liquidacion.factura_id,
@@ -570,9 +580,10 @@ async def refrescar_detalle_medico(
         .join(ObrasSociales, ObrasSociales.NRO_OBRASOCIAL == Liquidacion.obra_social_id)
         .where(
             Liquidacion.pago_id == pago_id,
-            DetalleLiquidacion.medico_id == medico_db_id,
+            DetalleLiquidacion.medico_id.in_(ids),
         )
         .group_by(
+            DetalleLiquidacion.medico_id,
             Liquidacion.id,
             Liquidacion.obra_social_id,
             Liquidacion.factura_id,
@@ -582,12 +593,13 @@ async def refrescar_detalle_medico(
             Liquidacion.mes_periodo,
             Liquidacion.anio_periodo,
         )
-    )).all()
+    )).all():
+        ctx.liq[r.medico_id].append(r)
 
-    # ── 2. Ajustes individuales del médico en este pago ──────────────────────
-    # Un row por cada Ajuste (no agrupado), con contexto del lote
-    ajuste_rows = (await db.execute(
+    # ── 2. Ajustes individuales (un row por cada Ajuste, con contexto del lote) ──
+    for r in (await db.execute(
         select(
+            Ajuste.medico_id.label("medico_id"),
             Ajuste.id.label("ajuste_id"),
             Ajuste.tipo,
             Ajuste.honorarios,
@@ -604,15 +616,17 @@ async def refrescar_detalle_medico(
         .join(LoteAjuste, LoteAjuste.id == Ajuste.lote_id)
         .where(
             LoteAjuste.pago_id == pago_id,
-            Ajuste.medico_id == medico_db_id,
+            Ajuste.medico_id.in_(ids),
         )
         .order_by(LoteAjuste.id, Ajuste.id)
-    )).all()
+    )).all():
+        ctx.ajustes[r.medico_id].append(r)
 
-    # ── 2b. Adelantos del médico en este pago (una fila por adelanto) ─────────
+    # ── 2b. Adelantos (una fila por adelanto) ─────────────────────────────────
     A, I = LiquidacionAdelanto, LiquidacionAdelantoItem
-    adelanto_rows = (await db.execute(
+    for r in (await db.execute(
         select(
+            I.medico_id.label("medico_id"),
             A.id.label("adelanto_id"), A.obra_social_id,
             ObrasSociales.OBRA_SOCIAL.label("obra_social_nombre"),
             FacturacionCMC.nro_factura, FacturacionCMC.version.label("factura_version"),
@@ -629,12 +643,219 @@ async def refrescar_detalle_medico(
         .where(
             A.pago_id == pago_id,
             A.estado.in_(ESTADOS_EN_PAGO),
-            I.medico_id == medico_db_id,
+            I.medico_id.in_(ids),
         )
-        .group_by(A.id, A.obra_social_id, ObrasSociales.OBRA_SOCIAL, FacturacionCMC.nro_factura,
+        .group_by(I.medico_id, A.id, A.obra_social_id, ObrasSociales.OBRA_SOCIAL, FacturacionCMC.nro_factura,
                   FacturacionCMC.version, A.mes_periodo, A.anio_periodo)
         .order_by(A.id)
-    )).all()
+    )).all():
+        ctx.adelantos[r.medico_id].append(r)
+
+    # ── Compensaciones ────────────────────────────────────────────────────────
+    for c in (await db.execute(
+        select(Compensacion)
+        .where(
+            Compensacion.pago_id == pago_id,
+            Compensacion.estado.in_(COMP_EN_PAGO),
+            Compensacion.medico_id.in_(ids),
+        )
+        .order_by(Compensacion.id)
+    )).scalars().all():
+        ctx.compensaciones[c.medico_id].append(c)
+
+    # ── Saldo arrastrado ──────────────────────────────────────────────────────
+    ctx.arrastres = await detalle_arrastres_por_medico(db, pago_id, set(ids))
+
+    # ── 4. Deducciones agrupadas por (nro_colegio + periodo_a_aplicar) ────────
+    # Lo descuenta quien paga (el pagador, si lo hay): es de quien sale la plata.
+    pagador = func.coalesce(Deduccion.pagador_medico_id, Deduccion.medico_id)
+    no_arrastre = await _no_es_arrastre(db)
+    group_ded = (
+        Conceptos.nro_colegio, Conceptos.nombre, Deduccion.medico_id, Deduccion.mes_aplicar, Deduccion.anio_aplicar, pagador,
+    )
+    if pago.estado in ("C", "P"):
+        # Pago cerrado (C o P): usamos lo efectivamente aplicado via DeduccionAplicacion
+        ded_rows = (await db.execute(
+            select(
+                pagador.label("pagador_id"),
+                Conceptos.nro_colegio.label("nro_deduccion"),
+                Conceptos.nombre.label("nombre_deduccion"),
+                Deduccion.medico_id.label("titular_id"),
+                Deduccion.mes_aplicar,
+                Deduccion.anio_aplicar,
+                func.coalesce(func.sum(DeduccionAplicacion.aplicado), 0).label("total"),
+                func.coalesce(func.sum(Deduccion.calculado_total), 0).label("adeudado"),
+                func.group_concat(Deduccion.id).label("ded_ids"),
+            )
+            .select_from(DeduccionAplicacion)
+            .join(Deduccion, Deduccion.id == DeduccionAplicacion.deduccion_id)
+            .outerjoin(Conceptos, Conceptos.id == Deduccion.descuento_id)
+            .where(
+                DeduccionAplicacion.pago_id == pago_id,
+                pagador.in_(ids),
+                # El saldo arrastrado no es una deducción: ya va en los débitos.
+                no_arrastre,
+            )
+            .group_by(*group_ded)
+            .order_by(Deduccion.anio_aplicar, Deduccion.mes_aplicar)
+        )).all()
+    else:
+        # Pago abierto: todavía no se cobró nada realmente, mostramos la preview
+        ded_rows = (await db.execute(
+            select(
+                pagador.label("pagador_id"),
+                Conceptos.nro_colegio.label("nro_deduccion"),
+                Conceptos.nombre.label("nombre_deduccion"),
+                Deduccion.medico_id.label("titular_id"),
+                Deduccion.mes_aplicar,
+                Deduccion.anio_aplicar,
+                func.coalesce(func.sum(Deduccion.monto_aplicado_preview), 0).label("total"),
+                func.coalesce(func.sum(Deduccion.calculado_total), 0).label("adeudado"),
+                func.group_concat(Deduccion.id).label("ded_ids"),
+                # Para «Quitar del pago»: sólo los porcentuales automáticos (las cuotas no se quitan).
+                func.group_concat(Deduccion.id).label("ids"),
+                func.max(case(
+                    ((Deduccion.origen == "automatico") & (Deduccion.porcentaje_aplicado > 0), 1), else_=0
+                )).label("quitable"),
+            )
+            .select_from(Deduccion)
+            .outerjoin(Conceptos, Conceptos.id == Deduccion.descuento_id)
+            .where(
+                # Todas las en_pago de cada médico, no sólo las generadas en este pago: las
+                # cuotas y deudas pendientes que entran solas tienen generado_en_pago_id NULL
+                # y quedaban fuera de la vista previa (el neto salía más alto que el real).
+                pagador.in_(ids),
+                Deduccion.estado == "en_pago",
+            )
+            .group_by(*group_ded)
+            .order_by(Deduccion.anio_aplicar, Deduccion.mes_aplicar)
+        )).all()
+    for r in ded_rows:
+        ctx.deducciones[r.pagador_id].append(r)
+    todas_las_filas = list(ded_rows)
+
+    if pago.estado in ("C", "P"):
+        # Las que estaban en el pago y no alcanzaron a cobrarse (el médico no tenía con qué) también van en el
+        # recibo, con cobrado 0 y el saldo que quedó, como el sistema anterior. Solo se conocen mientras se
+        # cierra el pago (ver DEDUCCIONES_EN_PAGO_AL_CIERRE).
+        ids_al_cierre = DEDUCCIONES_EN_PAGO_AL_CIERRE.get()
+        if ids_al_cierre:
+            cobradas_aca = select(DeduccionAplicacion.deduccion_id).where(DeduccionAplicacion.pago_id == pago_id)
+            for r in (await db.execute(
+                select(
+                    pagador.label("pagador_id"),
+                    Conceptos.nro_colegio.label("nro_deduccion"),
+                    Conceptos.nombre.label("nombre_deduccion"),
+                    Deduccion.medico_id.label("titular_id"),
+                    Deduccion.mes_aplicar,
+                    Deduccion.anio_aplicar,
+                    literal(Decimal("0")).label("total"),
+                    func.coalesce(func.sum(Deduccion.calculado_total), 0).label("adeudado"),
+                    func.group_concat(Deduccion.id).label("ded_ids"),
+                )
+                .select_from(Deduccion)
+                .outerjoin(Conceptos, Conceptos.id == Deduccion.descuento_id)
+                .where(
+                    Deduccion.id.in_(ids_al_cierre),
+                    Deduccion.id.not_in(cobradas_aca),
+                    Deduccion.estado == "pendiente",
+                    pagador.in_(ids),
+                    no_arrastre,
+                )
+                .group_by(*group_ded)
+                .order_by(Deduccion.anio_aplicar, Deduccion.mes_aplicar)
+            )).all():
+                ctx.deducciones[r.pagador_id].append(r)
+                todas_las_filas.append(r)
+
+    # Deducciones de otro médico que este paga (el pagador): el recibo aclara por quién.
+    titulares_ajenos = {r.titular_id for r in todas_las_filas if r.titular_id != r.pagador_id}
+    if titulares_ajenos:
+        for tid, nro, nombre in (await db.execute(
+            select(ListadoMedico.ID, ListadoMedico.NRO_SOCIO, ListadoMedico.NOMBRE)
+            .where(ListadoMedico.ID.in_(titulares_ajenos))
+        )).all():
+            ctx.titulares[tid] = {"nro_socio": nro, "nombre": nombre}
+
+    # Lo ya cobrado de cada deducción ANTES de este pago: en pagos anteriores y en caja. El «adeudado» es lo que se
+    # debía al empezar el pago (cuota − cobrado antes), como el sistema anterior: una cuota de 10.000 con 8.000
+    # cobrados antes figura con adeudado 2.000, no 10.000. El saldo es adeudado − cobrado en este pago.
+    ids_ded = {int(i) for r in todas_las_filas for i in str(r.ded_ids or "").split(",") if i}
+    if ids_ded:
+        # La caja cuenta si se cobró antes del cierre; con el pago abierto cuenta toda (ya bajó el saldo).
+        caja_antes = DeduccionAplicacion.pago_id.is_(None)
+        if pago.estado in ("C", "P") and pago.cierre_timestamp is not None:
+            caja_antes = and_(caja_antes, DeduccionAplicacion.created_at <= pago.cierre_timestamp)
+        ids_lista = list(ids_ded)
+        for desde in range(0, len(ids_lista), 2000):
+            for did, monto in (await db.execute(
+                select(DeduccionAplicacion.deduccion_id, func.coalesce(func.sum(DeduccionAplicacion.aplicado), 0))
+                .where(
+                    DeduccionAplicacion.deduccion_id.in_(ids_lista[desde:desde + 2000]),
+                    or_(DeduccionAplicacion.pago_id < pago_id, caja_antes),
+                )
+                .group_by(DeduccionAplicacion.deduccion_id)
+            )).all():
+                ctx.cobrado_antes[did] = _to_dec(monto)
+
+    if con_resumenes:
+        for pm in (await db.execute(
+            select(PagoMedico).where(PagoMedico.pago_id == pago_id, PagoMedico.medico_id.in_(ids))
+        )).scalars().all():
+            ctx.resumenes.setdefault(pm.medico_id, pm)
+    return ctx
+
+
+# ================================================
+# Refrescar detalle de un médico en un pago
+# ================================================
+async def refrescar_detalle_medico(
+    db: AsyncSession,
+    pago_id: int,
+    medico_db_id: int,
+    pago: Optional[Pago] = None,
+    guardar: bool = True,
+    ctx: Optional[_CtxPago] = None,
+    flush: bool = True,
+) -> dict:
+    """
+    Recalcula y persiste PagoMedico + Recibo para un médico en un pago.
+    Con `guardar=False` sólo calcula y devuelve (lo usa la consulta de lectura).
+    Devuelve {medico_db_id: {info_medico, resumen, detalle}}.
+
+    `ctx` trae ya leídos los datos de varios médicos (ver _CtxPago); sin él se leen los de este solo.
+    Con `flush=False` el llamador hace el flush de todos juntos al terminar.
+
+    Nota: medico_db_id es ListadoMedico.ID (PK interna), no NRO_SOCIO.
+    """
+    if pago is None:
+        pago = await db.get(Pago, pago_id)
+        if not pago:
+            raise HTTPException(404, "Pago no encontrado")
+
+    if ctx is None:
+        ctx = await _precargar_ctx(db, pago_id, pago, {medico_db_id}, con_resumenes=guardar)
+    medico = ctx.medicos.get(medico_db_id)
+    if not medico:
+        raise HTTPException(404, f"Médico ID {medico_db_id} no encontrado")
+
+    info_medico = {
+        "id": medico.ID,
+        "nro_socio": medico.NRO_SOCIO,
+        "matricula": medico.MATRICULA_PROV,
+        "nombre": medico.NOMBRE,
+    }
+
+    # ── 1. Liquidaciones donde participó el médico ────────────────────────────
+    # DetalleLiquidacion.medico_id == listado_medico.ID
+    liq_rows = ctx.liq.get(medico_db_id, [])
+
+    # ── 2. Ajustes individuales del médico en este pago ──────────────────────
+    # Un row por cada Ajuste (no agrupado), con contexto del lote
+    ajuste_rows = ctx.ajustes.get(medico_db_id, [])
+
+    # ── 2b. Adelantos del médico en este pago (una fila por adelanto) ─────────
+    adelanto_rows = ctx.adelantos.get(medico_db_id, [])
 
     # ── 3. Construir mapa de liquidaciones ────────────────────────────────────
     liq_map: dict[int, dict] = {}
@@ -691,15 +912,7 @@ async def refrescar_detalle_medico(
 
     # Compensaciones del médico en este pago: no son producción (no tocan bruto, honorarios ni
     # gastos, así que no pagan porcentuales); suman o restan al reconocido.
-    comp_rows_med = (await db.execute(
-        select(Compensacion)
-        .where(
-            Compensacion.pago_id == pago_id,
-            Compensacion.estado.in_(COMP_EN_PAGO),
-            Compensacion.medico_id == medico_db_id,
-        )
-        .order_by(Compensacion.id)
-    )).scalars().all()
+    comp_rows_med = ctx.compensaciones.get(medico_db_id, [])
     compensaciones_out = [
         {"compensacion_id": c.id, "leyenda": leyenda_recibo(c), "importe": float(_to_dec(c.importe))}
         for c in comp_rows_med
@@ -769,7 +982,7 @@ async def refrescar_detalle_medico(
 
     # Saldo arrastrado: se resta como un débito más (igual que el sistema anterior), pero se
     # muestra aparte porque no viene de una obra social.
-    arrastres_items = await detalle_arrastres_medico(db, pago_id, medico_db_id)
+    arrastres_items = ctx.arrastres.get(medico_db_id, [])
     total_arrastres = sum((Decimal(str(a["total"])) for a in arrastres_items), Decimal("0"))
 
     # Totales de ajustes y serialización del mapa
@@ -793,142 +1006,9 @@ async def refrescar_detalle_medico(
         }
 
     # ── 4. Deducciones agrupadas por (nro_colegio + periodo_a_aplicar) ────────
-    if pago.estado in ("C", "P"):
-        # Pago cerrado (C o P): usamos lo efectivamente aplicado via DeduccionAplicacion
-        ded_rows = (await db.execute(
-            select(
-                Conceptos.nro_colegio.label("nro_deduccion"),
-                Conceptos.nombre.label("nombre_deduccion"),
-                Deduccion.medico_id.label("titular_id"),
-                Deduccion.mes_aplicar,
-                Deduccion.anio_aplicar,
-                func.coalesce(func.sum(DeduccionAplicacion.aplicado), 0).label("total"),
-                func.coalesce(func.sum(Deduccion.calculado_total), 0).label("adeudado"),
-                func.group_concat(Deduccion.id).label("ded_ids"),
-            )
-            .select_from(DeduccionAplicacion)
-            .join(Deduccion, Deduccion.id == DeduccionAplicacion.deduccion_id)
-            .outerjoin(Conceptos, Conceptos.id == Deduccion.descuento_id)
-            .where(
-                DeduccionAplicacion.pago_id == pago_id,
-                # Lo descuenta quien paga (el pagador, si lo hay): es de quien sale la plata.
-                func.coalesce(Deduccion.pagador_medico_id, Deduccion.medico_id) == medico_db_id,
-                # El saldo arrastrado no es una deducción: ya va en los débitos.
-                await _no_es_arrastre(db),
-            )
-            .group_by(
-                Conceptos.nro_colegio,
-                Conceptos.nombre,
-                Deduccion.medico_id,
-                Deduccion.mes_aplicar,
-                Deduccion.anio_aplicar,
-            )
-            .order_by(Deduccion.anio_aplicar, Deduccion.mes_aplicar)
-        )).all()
-    else:
-        # Pago abierto: todavía no se cobró nada realmente, mostramos la preview
-        ded_rows = (await db.execute(
-            select(
-                Conceptos.nro_colegio.label("nro_deduccion"),
-                Conceptos.nombre.label("nombre_deduccion"),
-                Deduccion.medico_id.label("titular_id"),
-                Deduccion.mes_aplicar,
-                Deduccion.anio_aplicar,
-                func.coalesce(func.sum(Deduccion.monto_aplicado_preview), 0).label("total"),
-                func.coalesce(func.sum(Deduccion.calculado_total), 0).label("adeudado"),
-                func.group_concat(Deduccion.id).label("ded_ids"),
-                # Para «Quitar del pago»: sólo los porcentuales automáticos (las cuotas no se quitan).
-                func.group_concat(Deduccion.id).label("ids"),
-                func.max(case(
-                    ((Deduccion.origen == "automatico") & (Deduccion.porcentaje_aplicado > 0), 1), else_=0
-                )).label("quitable"),
-            )
-            .select_from(Deduccion)
-            .outerjoin(Conceptos, Conceptos.id == Deduccion.descuento_id)
-            .where(
-                # Todas las en_pago de este médico, no sólo las generadas en este pago: las
-                # cuotas y deudas pendientes que entran solas tienen generado_en_pago_id NULL
-                # y quedaban fuera de la vista previa (el neto salía más alto que el real).
-                func.coalesce(Deduccion.pagador_medico_id, Deduccion.medico_id) == medico_db_id,
-                Deduccion.estado == "en_pago",
-            )
-            .group_by(
-                Conceptos.nro_colegio,
-                Conceptos.nombre,
-                Deduccion.medico_id,
-                Deduccion.mes_aplicar,
-                Deduccion.anio_aplicar,
-            )
-            .order_by(Deduccion.anio_aplicar, Deduccion.mes_aplicar)
-        )).all()
-
-    if pago.estado in ("C", "P"):
-        # Las que estaban en el pago y no alcanzaron a cobrarse (el médico no tenía con qué) también van en el
-        # recibo, con cobrado 0 y el saldo que quedó, como el sistema anterior. Solo se conocen mientras se
-        # cierra el pago (ver DEDUCCIONES_EN_PAGO_AL_CIERRE).
-        ids_al_cierre = DEDUCCIONES_EN_PAGO_AL_CIERRE.get()
-        if ids_al_cierre:
-            cobradas_aca = select(DeduccionAplicacion.deduccion_id).where(DeduccionAplicacion.pago_id == pago_id)
-            sin_cobrar = (await db.execute(
-                select(
-                    Conceptos.nro_colegio.label("nro_deduccion"),
-                    Conceptos.nombre.label("nombre_deduccion"),
-                    Deduccion.medico_id.label("titular_id"),
-                    Deduccion.mes_aplicar,
-                    Deduccion.anio_aplicar,
-                    literal(Decimal("0")).label("total"),
-                    func.coalesce(func.sum(Deduccion.calculado_total), 0).label("adeudado"),
-                    func.group_concat(Deduccion.id).label("ded_ids"),
-                )
-                .select_from(Deduccion)
-                .outerjoin(Conceptos, Conceptos.id == Deduccion.descuento_id)
-                .where(
-                    Deduccion.id.in_(ids_al_cierre),
-                    Deduccion.id.not_in(cobradas_aca),
-                    Deduccion.estado == "pendiente",
-                    func.coalesce(Deduccion.pagador_medico_id, Deduccion.medico_id) == medico_db_id,
-                    await _no_es_arrastre(db),
-                )
-                .group_by(
-                    Conceptos.nro_colegio,
-                    Conceptos.nombre,
-                    Deduccion.medico_id,
-                    Deduccion.mes_aplicar,
-                    Deduccion.anio_aplicar,
-                )
-                .order_by(Deduccion.anio_aplicar, Deduccion.mes_aplicar)
-            )).all()
-            ded_rows = list(ded_rows) + list(sin_cobrar)
-
-    # Deducciones de otro médico que este paga (el pagador): el recibo aclara por quién.
-    titulares_ajenos = {r.titular_id for r in ded_rows if r.titular_id != medico_db_id}
-    titular_info: dict[int, dict] = {}
-    if titulares_ajenos:
-        for tid, nro, nombre in (await db.execute(
-            select(ListadoMedico.ID, ListadoMedico.NRO_SOCIO, ListadoMedico.NOMBRE)
-            .where(ListadoMedico.ID.in_(titulares_ajenos))
-        )).all():
-            titular_info[tid] = {"nro_socio": nro, "nombre": nombre}
-
-    # Lo ya cobrado de cada deducción ANTES de este pago: en pagos anteriores y en caja. El «adeudado» es lo que se
-    # debía al empezar el pago (cuota − cobrado antes), como el sistema anterior: una cuota de 10.000 con 8.000
-    # cobrados antes figura con adeudado 2.000, no 10.000. El saldo es adeudado − cobrado en este pago.
-    ids_ded = {int(i) for r in ded_rows for i in str(r.ded_ids or "").split(",") if i}
-    cobrado_antes: dict[int, Decimal] = {}
-    if ids_ded:
-        # La caja cuenta si se cobró antes del cierre; con el pago abierto cuenta toda (ya bajó el saldo).
-        caja_antes = DeduccionAplicacion.pago_id.is_(None)
-        if pago.estado in ("C", "P") and pago.cierre_timestamp is not None:
-            caja_antes = and_(caja_antes, DeduccionAplicacion.created_at <= pago.cierre_timestamp)
-        for did, monto in (await db.execute(
-            select(DeduccionAplicacion.deduccion_id, func.coalesce(func.sum(DeduccionAplicacion.aplicado), 0))
-            .where(
-                DeduccionAplicacion.deduccion_id.in_(ids_ded),
-                or_(DeduccionAplicacion.pago_id < pago_id, caja_antes),
-            )
-            .group_by(DeduccionAplicacion.deduccion_id)
-        )).all():
-            cobrado_antes[did] = _to_dec(monto)
+    ded_rows = ctx.deducciones.get(medico_db_id, [])
+    titular_info = ctx.titulares
+    cobrado_antes = ctx.cobrado_antes
 
     total_deducciones = Decimal("0")
     ded_detalle = []
@@ -1005,12 +1085,7 @@ async def refrescar_detalle_medico(
         return {medico_db_id: full_doc}
 
     # ── 6. Upsert PagoMedico ──────────────────────────────────────────────────
-    existing_pm = (await db.execute(
-        select(PagoMedico).where(
-            PagoMedico.pago_id == pago_id,
-            PagoMedico.medico_id == medico_db_id,
-        )
-    )).scalars().first()
+    existing_pm = ctx.resumenes.get(medico_db_id)
 
     pm_vals = dict(
         honorarios=total_liq_honorarios,
@@ -1028,9 +1103,12 @@ async def refrescar_detalle_medico(
         for k, v in pm_vals.items():
             setattr(existing_pm, k, v)
     else:
-        db.add(PagoMedico(pago_id=pago_id, medico_id=medico_db_id, **pm_vals))
+        nuevo = PagoMedico(pago_id=pago_id, medico_id=medico_db_id, **pm_vals)
+        db.add(nuevo)
+        ctx.resumenes[medico_db_id] = nuevo
 
-    await db.flush()
+    if flush:
+        await db.flush()
     return {medico_db_id: full_doc}
 
 
@@ -1039,30 +1117,40 @@ async def generar_recibo_medico(
     pago_id: int,
     medico_db_id: int,
     pago: Optional[Pago] = None,
+    pm: Optional[PagoMedico] = None,
+    recibos_por_resumen: Optional[dict[int, Recibo]] = None,
+    flush: bool = True,
 ) -> Recibo:
     """
     Crea o actualiza el Recibo de un médico en un pago a partir de su PagoMedico.
     El estado inicial es 'en_revision' (pago abierto) o 'liquidado' (pago cerrado).
+
+    Al generar los de todo un pago, `pm` y `recibos_por_resumen` (los recibos ya existentes por pago_medico_id)
+    evitan dos consultas por médico, y con `flush=False` el llamador hace un solo flush al final.
     """
     if pago is None:
         pago = await db.get(Pago, pago_id)
         if not pago:
             raise HTTPException(404, "Pago no encontrado")
 
-    pm = (await db.execute(
-        select(PagoMedico).where(
-            PagoMedico.pago_id == pago_id,
-            PagoMedico.medico_id == medico_db_id,
-        )
-    )).scalars().first()
+    if pm is None:
+        pm = (await db.execute(
+            select(PagoMedico).where(
+                PagoMedico.pago_id == pago_id,
+                PagoMedico.medico_id == medico_db_id,
+            )
+        )).scalars().first()
     if not pm:
         raise HTTPException(404, f"PagoMedico no encontrado para médico {medico_db_id} en pago {pago_id}")
 
     estado_recibo = "liquidado" if pago.estado in ("C", "P") else "en_revision"
 
-    existing = (await db.execute(
-        select(Recibo).where(Recibo.pago_medico_id == pm.id)
-    )).scalars().first()
+    if recibos_por_resumen is not None:
+        existing = recibos_por_resumen.get(pm.id)
+    else:
+        existing = (await db.execute(
+            select(Recibo).where(Recibo.pago_medico_id == pm.id)
+        )).scalars().first()
 
     if existing and existing.estado == "emitido":
         # Un recibo emitido es el punto de no retorno: no se vuelve a tocar.
@@ -1087,8 +1175,11 @@ async def generar_recibo_medico(
             estado=estado_recibo,
         )
         db.add(recibo)
+        if recibos_por_resumen is not None:
+            recibos_por_resumen[pm.id] = recibo
 
-    await db.flush()
+    if flush:
+        await db.flush()
     return recibo
 
 
@@ -1139,10 +1230,12 @@ async def refrescar_todos_medicos(db: AsyncSession, pago_id: int, pago: Pago) ->
     await quitar_resumenes_de_ausentes(db, pago_id, presentes)
     medico_ids = sorted(presentes)
 
+    ctx = await _precargar_ctx(db, pago_id, pago, presentes)
     result: dict = {}
     for mid in medico_ids:
-        r = await refrescar_detalle_medico(db, pago_id, mid, pago=pago)
+        r = await refrescar_detalle_medico(db, pago_id, mid, pago=pago, ctx=ctx, flush=False)
         result.update(r)
+    await db.flush()
     return result
 
 
@@ -1280,8 +1373,10 @@ async def generar_todos_recibos(
         medico_ids = [mid for mid in medico_ids if mid in presentes]
         if not medico_ids:
             raise HTTPException(404, "Los médicos indicados no participan en este pago")
+        ctx = await _precargar_ctx(db, pago_id, pago, set(medico_ids))
         for mid in medico_ids:
-            await refrescar_detalle_medico(db, pago_id, mid, pago=pago)
+            await refrescar_detalle_medico(db, pago_id, mid, pago=pago, ctx=ctx, flush=False)
+        await db.flush()
     else:
         await refrescar_todos_medicos(db, pago_id, pago)
 
@@ -1297,6 +1392,10 @@ async def generar_todos_recibos(
     if not pm_rows:
         raise HTTPException(404, "No se encontraron PagoMedico para los médicos indicados")
 
+    recibos_por_resumen = {
+        r.pago_medico_id: r
+        for r in (await db.execute(select(Recibo).where(Recibo.pago_id == pago_id))).scalars().all()
+    }
     recibos = []
     for pm in pm_rows:
         if _to_dec(pm.bruto) == 0 and _to_dec(pm.neto_a_pagar) <= 0:
@@ -1305,7 +1404,9 @@ async def generar_todos_recibos(
                 delete(Recibo).where(Recibo.pago_medico_id == pm.id, Recibo.estado != "emitido")
             )
             continue
-        recibo = await generar_recibo_medico(db, pago_id, pm.medico_id, pago=pago)
+        recibo = await generar_recibo_medico(
+            db, pago_id, pm.medico_id, pago=pago, pm=pm, recibos_por_resumen=recibos_por_resumen, flush=False
+        )
         recibos.append(recibo)
     await db.flush()
     return recibos

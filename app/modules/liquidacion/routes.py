@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth.deps import get_current_user
 from app.db.database import get_db
 from app.db.models import (
     DetalleLiquidacion,
@@ -22,6 +23,8 @@ from app.modules.liquidacion.schemas import (
     LiquidacionCreate,
     LiquidacionPorcentajeUpdate,
     LiquidacionRead,
+    MiReciboDetalle,
+    MiReciboItem,
     ReciboRead,
 )
 from app.modules.liquidacion.service import (
@@ -310,6 +313,63 @@ async def obtener_recibo(recibo_id: int, db: AsyncSession = Depends(get_db)):
     if not row:
         raise HTTPException(404, "Recibo no encontrado")
     return row
+
+
+# ================================================
+# GET: Los recibos del médico logueado (los que ya se emitieron)
+# ================================================
+# Un recibo en revisión o liquidado es un borrador: todavía puede cambiar. El médico ve el suyo recién cuando se
+# emite (al marcar el pago como pagado) y nunca el de otro: se filtra por el `uid` del token, no por un parámetro.
+ESTADOS_RECIBO_VISIBLES = ("emitido", "pagado")
+
+
+def _item_recibo_propio(recibo: Recibo, pago: Pago) -> dict:
+    return {
+        "id": recibo.id,
+        "nro_recibo": recibo.nro_recibo,
+        "pago_id": recibo.pago_id,
+        "anio": pago.anio,
+        "mes": pago.mes,
+        "descripcion": pago.descripcion,
+        "total_neto": recibo.total_neto,
+        "estado": recibo.estado,
+        "emision_timestamp": recibo.emision_timestamp,
+    }
+
+
+def _uid_del_token(user: dict) -> int:
+    uid = user.get("uid")
+    if uid is None:
+        # Token emitido antes de que existiera el claim: el front renueva con /auth/refresh (ver app/auth/ownership.py).
+        raise HTTPException(401, "token_sin_identidad")
+    return int(uid)
+
+
+@router.get("/mis-recibos", response_model=List[MiReciboItem])
+async def mis_recibos(user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    uid = _uid_del_token(user)
+    filas = (await db.execute(
+        select(Recibo, Pago)
+        .join(Pago, Pago.id == Recibo.pago_id)
+        .where(Recibo.medico_id == uid, Recibo.estado.in_(ESTADOS_RECIBO_VISIBLES))
+        .order_by(Pago.anio.desc(), Pago.mes.desc(), Recibo.id.desc())
+    )).all()
+    return [_item_recibo_propio(r, p) for r, p in filas]
+
+
+@router.get("/mis-recibos/{recibo_id}", response_model=MiReciboDetalle)
+async def mi_recibo(recibo_id: int, user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    uid = _uid_del_token(user)
+    fila = (await db.execute(
+        select(Recibo, Pago)
+        .join(Pago, Pago.id == Recibo.pago_id)
+        .where(Recibo.id == recibo_id, Recibo.medico_id == uid, Recibo.estado.in_(ESTADOS_RECIBO_VISIBLES))
+    )).first()
+    if fila is None:
+        # El de otro médico o uno sin emitir: misma respuesta que si no existiera, para no revelar cuáles hay.
+        raise HTTPException(404, "Recibo no encontrado")
+    recibo, pago = fila
+    return {**_item_recibo_propio(recibo, pago), "detalle_json": recibo.detalle_json}
 
 
 # ================================================

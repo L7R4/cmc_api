@@ -586,6 +586,7 @@ async def _ded_to_historial(db: AsyncSession, ded: Deduccion) -> DeduccionHistor
         descuento_nombre=desc_nombre,
         monto=ded.calculado_total,
         saldo_pendiente=ded.calculado_total - ded.monto_aplicado,
+        monto_aplicado=ded.monto_aplicado,
         monto_aplicado_preview=ded.monto_aplicado_preview,
         mes_periodo=ded.mes_aplicar,
         anio_periodo=ded.anio_aplicar,

@@ -8,6 +8,8 @@ from fastapi import HTTPException
 from sqlalchemy import and_, case, delete, false, func, not_, or_, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.orm.util import identity_key
 
 from app.db.models import (
     Ajuste,
@@ -25,6 +27,7 @@ from app.db.models import (
 )
 from app.modules.deducciones.schemas import (
     ConteoEstado,
+    DeduccionCobroItem,
     DeduccionCreate,
     DeduccionHistorialItem,
     DeduccionHistorialPage,
@@ -370,6 +373,41 @@ async def _auto_generar_deducciones_porcentuales(db: AsyncSession, pago: Pago) -
     return {"cantidad": len(creados), "ids": [d.id for d in creados]}
 
 
+async def _actualizar_columna_por_id(
+    db: AsyncSession,
+    columna: str,
+    valores: dict[int, Decimal],
+    sumar: bool = False,
+    lote: int = 500,
+) -> None:
+    """
+    Una columna de Deduccion con un valor distinto por fila, en UN update por tanda (CASE) en vez de uno por
+    deducción. Con `sumar=True` el valor se suma al actual. Un update del ORM con la sincronización por defecto
+    compara su criterio contra TODOS los objetos de la sesión; hecho una vez por deducción, el cierre de un pago
+    con miles de deducciones tardaba la mitad del tiempo en eso. Acá no se sincroniza y los objetos que ya están
+    cargados se actualizan en memoria con el mismo valor que quedó en la base.
+    """
+    if not valores:
+        return
+    col = getattr(Deduccion, columna)
+    ids = list(valores)
+    for i in range(0, len(ids), lote):
+        trozo = ids[i:i + lote]
+        por_fila = case({k: valores[k] for k in trozo}, value=Deduccion.id, else_=0)
+        await db.execute(
+            update(Deduccion)
+            .where(Deduccion.id.in_(trozo))
+            .values({columna: (col + por_fila) if sumar else por_fila})
+            .execution_options(synchronize_session=False)
+        )
+    mapa = db.sync_session.identity_map
+    for ded_id, valor in valores.items():
+        obj = mapa.get(identity_key(Deduccion, ded_id))
+        if obj is None or columna not in obj.__dict__:
+            continue
+        set_committed_value(obj, columna, (obj.__dict__[columna] + valor) if sumar else valor)
+
+
 async def _recalcular_montos_aplicados_en_pago(db: AsyncSession, pago_id: int) -> None:
     """
     Recalcula monto_aplicado_preview de todas las deducciones en_pago del pago
@@ -417,6 +455,7 @@ async def _recalcular_montos_aplicados_en_pago(db: AsyncSession, pago_id: int) -
         pagador = ded.pagador_medico_id if ded.pagador_medico_id is not None else ded.medico_id
         by_pagador[pagador].append(ded)
 
+    previews: dict[int, Decimal] = {}
     for pagador_id, pagador_deds in by_pagador.items():
         disponible = disponible_map.get(pagador_id, Decimal("0"))
         if disponible <= Decimal("0"):
@@ -433,11 +472,9 @@ async def _recalcular_montos_aplicados_en_pago(db: AsyncSession, pago_id: int) -
                 continue
             tomar = min(saldo, restante)
             restante -= tomar
-            await db.execute(
-                update(Deduccion)
-                .where(Deduccion.id == ded.id)
-                .values(monto_aplicado_preview=tomar)
-            )
+            previews[ded.id] = tomar
+
+    await _actualizar_columna_por_id(db, "monto_aplicado_preview", previews)
 
 
 async def generar_y_recalcular_porcentuales(db: AsyncSession, pago_id: int) -> dict:
@@ -735,7 +772,10 @@ def _condicion_estado(estado: Optional[str]):
     for e in (x.strip() for x in estado.split(",")):
         if not e:
             continue
-        if e == "vencida":
+        if e == "con_cobros":
+            # «Pagadas»: todo lo que ya tiene algo cobrado, entera o en parte (una cuota de 10.000 con 8.000 cobrados sigue «pendiente» pero está pagada en parte)
+            partes.append(and_(Deduccion.estado.in_(("pendiente", "en_pago", "aplicado")), Deduccion.monto_aplicado > 0))
+        elif e == "vencida":
             partes.append(vencida)
         elif e == "pendiente":
             partes.append(and_(Deduccion.estado == "pendiente", not_(vencida)))
@@ -816,6 +856,7 @@ def _a_item_historial(
         descuento_nombre=desc_nombre or "",
         monto=ded.calculado_total,
         saldo_pendiente=ded.calculado_total - ded.monto_aplicado,
+        monto_aplicado=ded.monto_aplicado,
         monto_aplicado_preview=ded.monto_aplicado_preview,
         mes_periodo=ded.mes_aplicar,
         anio_periodo=ded.anio_aplicar,
@@ -839,13 +880,19 @@ def _monto_visible():
 
 
 def _solo_aplicadas(estado: Optional[str]) -> bool:
-    return bool(estado) and {e.strip() for e in estado.split(",") if e.strip()} == {"aplicado"}
+    return bool(estado) and {e.strip() for e in estado.split(",") if e.strip()} in ({"aplicado"}, {"con_cobros"})
+
+
+def _solo_con_cobros(estado: Optional[str]) -> bool:
+    return bool(estado) and {e.strip() for e in estado.split(",") if e.strip()} == {"con_cobros"}
 
 
 def _select_historial(por_aplicacion: bool = False):
     """Del más reciente al más antiguo: por fecha de creación y, en las aplicadas, por fecha de aplicación.
     A igual fecha (el histórico migrado comparte día), por período y, al final, por id."""
     # La última vez que se descontó (en un pago) o se cobró (en caja): una cuota puede aplicarse en partes.
+    # La última vez que se descontó o se cobró. En los cobros del historial del sistema anterior (pago «Cobros históricos…») la fecha es la del
+    # último cobro del legacy (c18_historial_pagado.py la corrigió; antes era la de la migración).
     fecha_aplicacion = (
         select(func.max(DeduccionAplicacion.created_at))
         .where(DeduccionAplicacion.deduccion_id == Deduccion.id)
@@ -918,8 +965,10 @@ async def get_historial_deducciones(
     )
     filtros = await _filtros_historial(db, estado=estado, solo_en_pago=solo_en_pago, **comunes)
 
+    # En «Pagadas» el total es lo cobrado; en el resto, lo que todavía se debe (saldo) o el importe de la cuota
+    expr_total = Deduccion.monto_aplicado if _solo_con_cobros(estado) else _monto_visible()
     total, monto_total = (await db.execute(
-        select(func.count(Deduccion.id), func.coalesce(func.sum(_monto_visible()), 0)).where(*filtros)
+        select(func.count(Deduccion.id), func.coalesce(func.sum(expr_total), 0)).where(*filtros)
     )).one()
 
     rows = (await db.execute(
@@ -936,14 +985,45 @@ async def get_historial_deducciones(
         .group_by(estado_visible)
     )).all()
 
+    conteos = [ConteoEstado(estado=e, cantidad=int(c), monto=Decimal(m or 0)) for e, c, m in conteo_rows]
+    # «Pagadas»: cuántas tienen algo cobrado y cuánto se cobró en total
+    n_cc, m_cc = (await db.execute(
+        select(func.count(Deduccion.id), func.coalesce(func.sum(Deduccion.monto_aplicado), 0))
+        .where(*filtros_conteo, _condicion_estado("con_cobros"))
+    )).one()
+    conteos.append(ConteoEstado(estado="con_cobros", cantidad=int(n_cc or 0), monto=Decimal(m_cc or 0)))
+
     return DeduccionHistorialPage(
         total=int(total or 0),
         page=page,
         size=size,
         monto_total=Decimal(monto_total or 0),
         items=[_a_item_historial(r[0], r[1], r[2], r[3], r[4]) for r in rows],
-        conteos=[ConteoEstado(estado=e, cantidad=int(c), monto=Decimal(m or 0)) for e, c, m in conteo_rows],
+        conteos=conteos,
     )
+
+
+async def get_cobros_deduccion(db: AsyncSession, deduccion_id: int) -> list[DeduccionCobroItem]:
+    """Cada cobro de una deducción, del más viejo al más nuevo: en qué pago se descontó, si se cobró en caja o si viene del historial del sistema anterior."""
+    if await db.get(Deduccion, deduccion_id) is None:
+        raise ValueError("not_found")
+    rows = (await db.execute(
+        select(DeduccionAplicacion.id, DeduccionAplicacion.pago_id, DeduccionAplicacion.aplicado, DeduccionAplicacion.created_at,
+               Pago.descripcion, Pago.mes, Pago.anio, Pago.estado)
+        .outerjoin(Pago, Pago.id == DeduccionAplicacion.pago_id)
+        .where(DeduccionAplicacion.deduccion_id == deduccion_id)
+        .order_by(DeduccionAplicacion.created_at, DeduccionAplicacion.id)
+    )).all()
+    out: list[DeduccionCobroItem] = []
+    for aid, pago_id, aplicado, creado, desc, mes, anio, _estado in rows:
+        if pago_id is None:
+            tipo, texto = "caja", "Cobrado en caja"
+        elif (desc or "").startswith(("Cobros históricos", "Migracion historica")):
+            tipo, texto = "historial", "Cobros anteriores (historial del sistema anterior; fecha del último cobro)"
+        else:
+            tipo, texto = "pago", f"Pago {int(mes):02d}/{anio} · {desc}" if mes and anio and anio > 2000 else f"Pago #{pago_id} · {desc}"
+        out.append(DeduccionCobroItem(id=aid, pago_id=pago_id, tipo=tipo, descripcion=texto, aplicado=Decimal(str(aplicado or 0)), fecha=creado))
+    return out
 
 
 async def get_historial_export(
@@ -1365,12 +1445,10 @@ async def _persistir_aplicaciones(
             )
         )
 
+    deltas: dict[int, Decimal] = defaultdict(lambda: Decimal("0"))
     for ded_id, delta in monto_aplicado_delta:
-        await db.execute(
-            update(Deduccion)
-            .where(Deduccion.id == ded_id)
-            .values(monto_aplicado=Deduccion.monto_aplicado + delta)
-        )
+        deltas[ded_id] += delta
+    await _actualizar_columna_por_id(db, "monto_aplicado", dict(deltas), sumar=True)
 
     if ids_aplicados:
         await db.execute(

@@ -35,6 +35,7 @@ from app.modules.deducciones.helpers import (
     _pagadores_de_descuento,
 )
 from app.modules.deducciones.schemas import (
+    DeduccionCobroItem,
     DeduccionCreate,
     DeduccionHistorialItem,
     DeduccionHistorialPage,
@@ -61,6 +62,7 @@ from app.modules.deducciones.service import (
     generar_y_recalcular_porcentuales,
     get_deducciones_aplicadas,
     get_historial_deducciones,
+    get_cobros_deduccion,
     get_historial_export,
     get_top_deudores,
     pagar_deduccion,
@@ -533,6 +535,15 @@ async def detalle_deduccion(id: int, db: AsyncSession = Depends(get_db)):
     if not ded:
         raise HTTPException(404, "Ítem no encontrado")
     return await _ded_to_historial(db, ded)
+
+
+@router.get("/{id}/cobros", response_model=List[DeduccionCobroItem])
+async def cobros_de_la_deduccion(id: int, db: AsyncSession = Depends(get_db)):
+    """Los cobros de una deducción: lo descontado en cada pago, lo cobrado en caja y lo que viene del historial del sistema anterior."""
+    try:
+        return await get_cobros_deduccion(db, id)
+    except ValueError as exc:
+        _handle_item_error(exc)
 
 
 @router.patch("/{id}", response_model=DeduccionHistorialItem)

@@ -119,3 +119,20 @@ class ReciboRead(BaseModel):
     class Config:
         from_attributes = True
 
+
+class MiReciboItem(BaseModel):
+    """Un recibo emitido, visto por el médico dueño: sin el id del médico ni el del resumen interno."""
+    id: int
+    nro_recibo: str
+    pago_id: int
+    anio: int
+    mes: int
+    descripcion: Optional[str] = None
+    total_neto: Decimal
+    estado: str
+    emision_timestamp: Optional[datetime.datetime] = None
+
+
+class MiReciboDetalle(MiReciboItem):
+    detalle_json: Optional[dict] = None
+

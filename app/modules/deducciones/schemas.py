@@ -204,6 +204,8 @@ class DeduccionHistorialItem(BaseModel):
     descuento_nombre: str
     monto: Decimal
     saldo_pendiente: Decimal = Decimal("0.00")
+    # Lo ya cobrado (en pagos y en caja): monto = monto_aplicado + saldo_pendiente.
+    monto_aplicado: Decimal = Decimal("0.00")
     monto_aplicado_preview: Decimal = Decimal("0.00")
     mes_periodo: Optional[int] = None
     anio_periodo: Optional[int] = None
@@ -218,6 +220,16 @@ class DeduccionHistorialItem(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class DeduccionCobroItem(BaseModel):
+    """Un cobro de una deducción: lo descontado en un pago, lo cobrado en caja o lo que viene del historial del sistema anterior."""
+    id: int
+    pago_id: Optional[int] = None
+    tipo: str                       # «pago» | «caja» | «historial»
+    descripcion: str
+    aplicado: Decimal
+    fecha: Optional[datetime.datetime] = None
 
 
 class ConteoEstado(BaseModel):

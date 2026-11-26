@@ -23,7 +23,9 @@ from app.modules.liquidacion.service import (
     factura_habilita_lote,
     factura_pagada as _factura_pagada,
     recalcular_totales_de_liquidacion,
+    repartir_honorarios_gastos,
     restaurar_ajustes_facturados,
+    to_dec,
     validar_porcentaje_pago,
 )
 from app.modules.deducciones.service import generar_y_recalcular_porcentuales
@@ -147,6 +149,8 @@ async def _validar_ajuste(
     id_atencion: Optional[int],
     medico_id: Optional[int],
     ajuste_id: Optional[int] = None,
+    debito_anterior: Decimal = Decimal("0"),
+    confirmar_exceso: bool = False,
 ) -> None:
     """Reglas de un ajuste (422 si no se cumplen). `ajuste_id` es el que se está editando.
 
@@ -154,8 +158,11 @@ async def _validar_ajuste(
     - Si apunta a una prestación: tiene que ser de la obra social del lote y de su factura
       (o de su período, si el lote no tiene factura), estar cerrada o liquidada, y el médico
       indicado, si se manda, tiene que ser el de la prestación.
-    - Se pueden cargar varios débitos o créditos sobre la misma prestación, pero lo
-      debitado en total (débitos menos créditos ya cargados) no puede pasar de su importe.
+    - Se pueden cargar varios débitos o créditos sobre la misma prestación. Si lo debitado en
+      total (débitos menos créditos ya cargados) pasa de su importe, no se bloquea: se avisa
+      con un 409 `debito_supera_importe` y se guarda al reenviar con `confirmar_exceso`. Sólo
+      se avisa cuando el débito del ítem sube (`debito_anterior` es lo que ya debitaba el que
+      se edita): cambiar el motivo o el % de un ítem excedido no vuelve a preguntar.
     """
     if (honorarios or Decimal("0")) + (gastos or Decimal("0")) <= 0:
         raise HTTPException(422, "El importe del ajuste no puede ser 0: cargá honorarios o gastos.")
@@ -182,7 +189,8 @@ async def _validar_ajuste(
     if medico_id is not None and medico_prestacion is not None and int(medico_id) != int(medico_prestacion):
         raise HTTPException(422, f"El médico indicado no es el de la prestación {id_atencion} (socio {det.cod_med}).")
 
-    if tipo == "d":
+    debito = (honorarios or Decimal("0")) + (gastos or Decimal("0"))
+    if tipo == "d" and debito > debito_anterior and not confirmar_exceso:
         stmt = select(
             func.coalesce(func.sum(case((Ajuste.tipo == "d", Ajuste.honorarios + Ajuste.gastos), else_=0)), 0),
             func.coalesce(func.sum(case((Ajuste.tipo == "c", Ajuste.honorarios + Ajuste.gastos), else_=0)), 0),
@@ -191,14 +199,33 @@ async def _validar_ajuste(
             stmt = stmt.where(Ajuste.id != ajuste_id)
         deb, cred = (await db.execute(stmt)).one()
         ya_debitado = Decimal(str(deb)) - Decimal(str(cred))
-        nuevo = ya_debitado + (honorarios or Decimal("0")) + (gastos or Decimal("0"))
+        nuevo = ya_debitado + debito
         importe = Decimal(str(det.importe_total or 0))
         if nuevo > importe:
-            raise HTTPException(
-                422,
-                f"Los débitos sobre la prestación {id_atencion} sumarían ${nuevo:,.2f} y superan su importe de "
-                f"${importe:,.2f} (ya hay ${ya_debitado:,.2f} debitado).",
-            )
+            raise HTTPException(409, {
+                "codigo": "debito_supera_importe",
+                "mensaje": (
+                    f"Los débitos sobre la prestación {id_atencion} sumarían ${nuevo:,.2f} y superan su importe de "
+                    f"${importe:,.2f} (ya hay ${ya_debitado:,.2f} debitado)."
+                ),
+            })
+
+
+def _precarga_del_debito(det: DetalleFacturacionCMC) -> tuple[Decimal, Decimal]:
+    """(honorarios, gastos) con que la pantalla precarga un débito: suman el importe de la prestación.
+
+    Las columnas de detalle_facturacion son el valor de UNA unidad y sin coseguro (y el ayudante
+    cobra de la suya), así que se reparten como en la liquidación y la diferencia con
+    `importe_total`, que es contra lo que se compara el débito, va a la parte más grande.
+    """
+    importe = to_dec(det.importe_total)
+    if importe <= 0:
+        return Decimal("0.00"), Decimal("0.00")
+    honorarios, gastos = repartir_honorarios_gastos(det)
+    resto = importe - honorarios - gastos
+    if honorarios >= gastos:
+        return honorarios + resto, gastos
+    return honorarios, gastos + resto
 
 
 async def _get_enriched_ajuste_rows(db: AsyncSession, lote_id: int):
@@ -646,8 +673,11 @@ async def buscar_atenciones(
             periodo=r.DetalleFacturacionCMC.periodo,
             cod_obr=str(r.DetalleFacturacionCMC.cod_obr),
             ya_debitado=ya_debitado.get(r.DetalleFacturacionCMC.id_detalle_prestaciones, Decimal("0")),
+            precarga_honorarios=precarga[0],
+            precarga_gastos=precarga[1],
         )
         for r in rows
+        for precarga in [_precarga_del_debito(r.DetalleFacturacionCMC)]
     ]
 
 
@@ -808,6 +838,7 @@ async def crear_ajuste(
     await _validar_ajuste(
         db, lote, tipo=payload.tipo, honorarios=payload.honorarios, gastos=payload.gastos,
         id_atencion=payload.id_atencion, medico_id=payload.medico_id,
+        confirmar_exceso=payload.confirmar_exceso,
     )
 
     porcentaje_pago = _porcentaje_del_item(payload.porcentaje_pago)
@@ -881,6 +912,8 @@ async def actualizar_ajuste(
         honorarios=payload.honorarios if payload.honorarios is not None else ajuste.honorarios,
         gastos=payload.gastos if payload.gastos is not None else ajuste.gastos,
         id_atencion=ajuste.id_atencion, medico_id=ajuste.medico_id, ajuste_id=ajuste.id,
+        debito_anterior=ajuste.honorarios + ajuste.gastos if ajuste.tipo == "d" else Decimal("0"),
+        confirmar_exceso=payload.confirmar_exceso,
     )
 
     if payload.tipo is not None:

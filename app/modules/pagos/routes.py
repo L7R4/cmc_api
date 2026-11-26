@@ -41,6 +41,7 @@ from app.modules.pagos.service import (
     generar_todos_recibos,
     informe_pago,
     recalcular_totales_pago,
+    _precargar_ctx,
     refrescar_detalle_medico,
     vista_previa_pago,
 )
@@ -505,8 +506,10 @@ async def obtener_pago_actualizado(
         return await refrescar_detalle_medico(db, pago_id, medico_id, pago=pago, guardar=False)
 
     resultado: dict = {}
-    for mid in sorted(await _medicos_en_pago(db, pago_id)):
-        resultado.update(await refrescar_detalle_medico(db, pago_id, mid, pago=pago, guardar=False))
+    presentes = await _medicos_en_pago(db, pago_id)
+    ctx = await _precargar_ctx(db, pago_id, pago, presentes, con_resumenes=False)
+    for mid in sorted(presentes):
+        resultado.update(await refrescar_detalle_medico(db, pago_id, mid, pago=pago, guardar=False, ctx=ctx))
     return resultado
 
 

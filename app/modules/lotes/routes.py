@@ -2,7 +2,7 @@ from decimal import Decimal
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import String, case, cast, func, or_, select
+from sqlalchemy import String, case, cast, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -707,6 +707,9 @@ async def cambiar_estado_lote(
       C → L : pasar al pago abierto (asigna pago_id automáticamente). Un lote con factura sólo
               pasa si su factura está en ese pago o ya fue pagada en otro (409 si no).
       L → C : quitar del pago (limpia pago_id)
+
+    `porcentaje_pago` (sólo C → L) se le pone a todos los ítems del lote antes de aplicarlo; sin él, cada
+    ítem entra con el suyo.
     """
     lote = await _get_lote_with_ajustes(db, lote_id)
     nuevo = payload.estado
@@ -716,6 +719,12 @@ async def cambiar_estado_lote(
 
     transicion = (lote.estado, nuevo)
     pago_id_afectado: Optional[int] = None
+
+    porcentaje: Optional[Decimal] = None
+    if payload.porcentaje_pago is not None:
+        if transicion != ("C", "L"):
+            raise HTTPException(422, "El % de pago sólo se indica al pasar el lote al pago")
+        porcentaje = validar_porcentaje_pago(payload.porcentaje_pago)
 
     if transicion == ("A", "C"):
         lote.estado = "C"
@@ -741,6 +750,8 @@ async def cambiar_estado_lote(
         lote.pago_id = pago_abierto.id
         lote.estado = "L"
         pago_id_afectado = pago_abierto.id
+        if porcentaje is not None:
+            await db.execute(update(Ajuste).where(Ajuste.lote_id == lote.id).values(porcentaje_pago=porcentaje))
         # Cada ajuste con un porcentaje de pago distinto de 100 se multiplica por el suyo (no por el de la factura).
         await aplicar_porcentaje_a_lote(db, lote)
 

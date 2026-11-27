@@ -18,6 +18,9 @@ class LoteAjusteCreate(BaseModel):
 
 class LoteCambiarEstadoPayload(BaseModel):
     estado: Literal["A", "C", "L"]
+    # Sólo al pasar el lote al pago (C → L): % de pago que se le pone a TODOS sus ítems. Si no se manda, cada
+    # ítem respeta el suyo.
+    porcentaje_pago: Optional[Decimal] = None
 
 
 class LoteRefacturacionCreate(BaseModel):

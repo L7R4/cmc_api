@@ -83,6 +83,8 @@ async def facturas_para_pago(
     que el operador vea qué va a pagar. La cantidad y el importe son de las
     prestaciones cerradas ('C') de esa factura que entran al pago. Las que están reservadas en
     un adelanto no entran (las paga el adelanto): se informan aparte en RESERVADAS.
+    Las de importe 0 no cuentan: `build_detalles_from_cmc` no las copia al pago, así que quedan
+    en 'C' para siempre y harían que una factura ya pagada se siga ofreciendo.
     """
     cod_obr = str(obra_social_id)
     D = DetalleFacturacionCMC
@@ -100,7 +102,11 @@ async def facturas_para_pago(
             func.sum(func.IF(reservada, 1, 0)).label("reservadas"),
             func.coalesce(func.sum(func.IF(reservada, D.importe_total, 0)), 0).label("importe_reservado"),
         )
-        .where(DetalleFacturacionCMC.cod_obr == cod_obr, DetalleFacturacionCMC.estado == "C")
+        .where(
+            DetalleFacturacionCMC.cod_obr == cod_obr,
+            DetalleFacturacionCMC.estado == "C",
+            DetalleFacturacionCMC.importe_total > 0,
+        )
         .group_by(DetalleFacturacionCMC.periodo, DetalleFacturacionCMC.version)
         .subquery()
     )
@@ -176,7 +182,8 @@ async def periodos_disponibles(
     (ver diagnóstico C3/A7 — build_detalles_from_cmc solo copia estado='C', y
     desde que el cierre de pago marca 'L' lo ya liquidado, "hay algo pendiente"
     se puede preguntar directamente en detalle_facturacion en vez de inferirlo
-    de si existe o no una Liquidacion.
+    de si existe o no una Liquidacion. Las prestaciones de importe 0 no son "algo
+    pendiente": no se liquidan nunca.
     """
     pendientes_subq = (
         select(DetalleFacturacionCMC.id_detalle_prestaciones)
@@ -184,6 +191,7 @@ async def periodos_disponibles(
             DetalleFacturacionCMC.cod_obr == str(obra_social_id),
             DetalleFacturacionCMC.periodo == FacturacionCMC.periodo,
             DetalleFacturacionCMC.estado == "C",
+            DetalleFacturacionCMC.importe_total > 0,
         )
         .limit(1)
     )

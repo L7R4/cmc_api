@@ -52,16 +52,23 @@ def _clean_str(v) -> str | None:
     return s or None
 
 
-async def _listado_defaults(db: AsyncSession, nro_socio: int):
-    lm = (await db.execute(select(ListadoMedico).where(ListadoMedico.NRO_SOCIO == nro_socio))).scalar_one_or_none()
-    if not lm:
-        return {}
-    return {
-        "NOMBRE": getattr(lm, "NOMBRE", None),
-        "MATRICULA_PROV": getattr(lm, "MATRICULA_PROV", None),
-        "MATRICULA_NAC": getattr(lm, "MATRICULA_NAC", None),
-        "TELEFONO_CONSULTA": getattr(lm, "TELEFONO_CONSULTA", None),
+def _listado_defaults(medico: ListadoMedico) -> dict:
+    """Datos del legajo que se copian a la fila del padrón.
+
+    Recibe la ficha ya buscada por `ID`: `NRO_SOCIO` no es único en
+    `listado_medico`, así que volver a buscar por él puede devolver dos filas.
+    Los vacíos se omiten (las columnas del padrón son NOT NULL con default) y
+    los textos se recortan al largo de la columna.
+    """
+    nombre = _clean_str(medico.NOMBRE)
+    telefono = _clean_str(medico.TELEFONO_CONSULTA)
+    datos = {
+        "NOMBRE": nombre[:40] if nombre else None,
+        "MATRICULA_PROV": medico.MATRICULA_PROV,
+        "MATRICULA_NAC": medico.MATRICULA_NAC,
+        "TELEFONO_CONSULTA": telefono[:25] if telefono else None,
     }
+    return {k: v for k, v in datos.items() if v is not None}
 # endregion
 
 
@@ -202,7 +209,7 @@ async def create_padron_checkbox(
         raise HTTPException(status_code=400, detail="Médico sin NRO_SOCIO")
 
     familia = await codigos_de_familia(db, nro_os)
-    defaults = await _listado_defaults(db, nro_socio)
+    defaults = _listado_defaults(medico)
 
     filas_por_codigo: dict[int, MedicoObraSocial] = {}
     creada_solicitada = False

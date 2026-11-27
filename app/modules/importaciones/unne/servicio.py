@@ -48,6 +48,7 @@ from app.modules.facturacion.service import (
     _gate_carga,
     _get_factura,
     derivar_tipo,
+    registrar_afiliados_nuevos,
     tpo_funcion_derivado,
 )
 from app.modules.importaciones import nucleo
@@ -297,7 +298,9 @@ async def procesar(
                 r.resultado = GRABADA
             await historial.registrar(db, historial.eventos_importacion([f for _, f in a_grabar], "unne"))
             await _ensure_factura_abierta(db, str(NRO_UNNE), periodo_destino, usuario_carga[:15])
+            pacientes = [(fila.dni_p, fila.nom_ape_p) for _, fila in a_grabar]
             await db.commit()
+            await registrar_afiliados_nuevos(db, pacientes, usuario_carga)
 
     return ImportacionOut(resumen=nucleo.resumir(resultados, periodo_destino), filas=resultados)
 

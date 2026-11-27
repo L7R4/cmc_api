@@ -39,6 +39,7 @@ from app.modules.facturacion.service import (
     _get_factura,
     calcular_importe_total,
     derivar_tipo,
+    registrar_afiliados_nuevos,
     resolver_precio,
     tpo_funcion_derivado,
 )
@@ -260,7 +261,9 @@ async def procesar(
             await _ensure_factura_abierta(
                 db, str(NRO_SWISS), periodo_destino, usuario_carga[:15]
             )
+        pacientes = [(fila.dni_p, fila.nom_ape_p) for _, fila in a_grabar]
         await db.commit()
+        await registrar_afiliados_nuevos(db, pacientes, usuario_carga)
 
     return ImportacionOut(
         resumen=nucleo.resumir(resultados, periodo_destino), filas=resultados

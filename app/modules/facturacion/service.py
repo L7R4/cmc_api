@@ -1,16 +1,19 @@
 import calendar
 import datetime
+import logging
 from dataclasses import dataclass
 from types import SimpleNamespace
 import os
+import re
 import shutil
 import uuid
 from decimal import ROUND_DOWN, Decimal
-from typing import NamedTuple, Optional, Sequence
+from typing import Iterable, NamedTuple, Optional, Sequence
 
 from fastapi import HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import String, and_, case, cast, func, or_, select, tuple_, update
+from pydantic import ValidationError
+from sqlalchemy import String, and_, case, cast, func, insert, or_, select, tuple_, update
 from sqlalchemy.orm import load_only
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -71,6 +74,8 @@ from app.modules.facturacion.schemas import (
     PrestacionUpdate,
     SocioRefOut,
 )
+
+log = logging.getLogger(__name__)
 
 FUENTE_PRECIO = "nm_historial_precio_codigo"
 CODIGOS_NO_PERMITIDOS = {"5000", "6000"}
@@ -682,12 +687,128 @@ async def get_afiliado_by_dni(db: AsyncSession, dni: str) -> Optional[Afiliado]:
     return (await db.execute(stmt)).scalar_one_or_none()
 
 
+_SEPARADORES_NUMERO = (".", "-", "/", " ")
+
+
+def numero_compacto(valor: str) -> str:
+    """El número de afiliado sin puntos, guiones, barras ni espacios."""
+    for s in _SEPARADORES_NUMERO:
+        valor = valor.replace(s, "")
+    return valor
+
+
+def _numero_compacto_sql(columna):
+    """`numero_compacto` del lado de la base."""
+    for s in _SEPARADORES_NUMERO:
+        columna = func.replace(columna, s, "")
+    return columna
+
+
 async def buscar_afiliados(db: AsyncSession, q: str, limit: int) -> list[Afiliado]:
-    """Autocomplete de afiliados por nombre (contiene) o DNI (prefijo)."""
+    """Autocomplete de afiliados.
+
+    * Por nombre: tienen que estar todas las palabras, en cualquier orden.
+    * Por número: que empiece con lo escrito, sin contar puntos, guiones, barras,
+      espacios. Con 4 caracteres o más tampoco cuentan los ceros a la izquierda (de
+      ninguno de los dos lados); con menos, «00011» traería todo lo que empieza con 11.
+
+    Primero la coincidencia exacta, así no queda fuera del límite.
+    """
     A = Afiliado
-    cond = or_(A.nombre.ilike(f"%{q}%"), A.dni.ilike(f"{q}%"))
-    stmt = select(A).where(cond).order_by(A.nombre.asc()).limit(limit)
+    texto = " ".join(q.split())
+    palabras = [p for p in re.split(r"[\s,]+", texto) if p]
+    if not palabras:
+        return []
+
+    condiciones = [and_(*(A.nombre.contains(p, autoescape=True) for p in palabras))]
+    orden = [(or_(A.dni == texto, A.nombre == texto), 0)]
+
+    compacto = numero_compacto(texto)
+    # Varias palabras sin ningún dígito son un nombre, no un número.
+    es_numero = re.fullmatch(r"[A-Za-z0-9]+", compacto) is not None and (
+        len(palabras) == 1 or any(c.isdigit() for c in compacto)
+    )
+    if es_numero:
+        numero = _numero_compacto_sql(A.dni)
+        sin_ceros = compacto.lstrip("0")
+        if len(sin_ceros) >= 4:
+            # `sin_ceros` es sólo letras y dígitos: no hace falta escaparlo.
+            igual = numero.regexp_match(f"^0*{sin_ceros}$")
+            empieza = numero.regexp_match(f"^0*{sin_ceros}")
+        else:
+            igual = numero == compacto
+            empieza = numero.startswith(compacto)
+        condiciones.append(empieza)
+        orden += [(igual, 1), (numero.startswith(compacto), 2)]
+
+    stmt = (
+        select(A)
+        .where(or_(*condiciones))
+        .order_by(case(*orden, else_=3), A.nombre.asc(), A.id.asc())
+        .limit(limit)
+    )
     return list((await db.execute(stmt)).scalars().all())
+
+
+# Nombre que devuelven los validadores en modo simulado: no es un paciente.
+_NOMBRE_SIMULADO = "AFILIADO SIMULADO"
+
+
+async def registrar_afiliados_nuevos(
+    db: AsyncSession, pacientes: Iterable[tuple[Optional[str], Optional[str]]], usuario: str,
+) -> int:
+    """Agrega al padrón los pacientes `(número, nombre)` de cargas ya grabadas
+    (validaciones e importadores) que todavía no estén. Devuelve cuántos sumó.
+
+    * Sin un número válido no se registra: sólo por nombre se llenaría de repetidos.
+    * El que ya está —con el mismo número, aunque cambien los separadores— no se toca.
+
+    Se llama **después** del commit de la carga y hace el suyo: nunca levanta, un fallo
+    acá no puede voltear una prestación que ya quedó grabada. Al fallar hace rollback,
+    que expira los objetos de la sesión: va al final, sin leer filas después.
+    """
+    try:
+        nuevos: dict[str, AfiliadoCreate] = {}
+        for numero, nombre in pacientes:
+            nombre = (nombre or "").strip()[:100] or None
+            if nombre and nombre.upper() == _NOMBRE_SIMULADO:
+                continue
+            try:
+                datos = AfiliadoCreate(dni=numero or None, nombre=nombre)
+            except ValidationError:
+                continue
+            if not datos.dni:
+                continue
+            clave = numero_compacto(datos.dni).lower()
+            if not clave.strip("0"):  # relleno: "0000"
+                continue
+            if clave not in nuevos or (not nuevos[clave].nombre and datos.nombre):
+                nuevos[clave] = datos
+        if not nuevos:
+            return 0
+
+        ya_estan = (await db.execute(
+            select(Afiliado.dni).where(_numero_compacto_sql(Afiliado.dni).in_(list(nuevos)))
+        )).scalars().all()
+        for dni in ya_estan:
+            nuevos.pop(numero_compacto(dni).lower(), None)
+        if not nuevos:
+            return 0
+
+        # IGNORE: si otra carga lo registró entre el SELECT y acá, queda el suyo.
+        # En orden de número para que dos importaciones no se crucen los locks.
+        resultado = await db.execute(
+            insert(Afiliado).prefix_with("IGNORE").values([
+                {"dni": d.dni, "nombre": d.nombre, "usuario": usuario[:30]}
+                for _, d in sorted(nuevos.items())
+            ])
+        )
+        await db.commit()
+        return resultado.rowcount
+    except Exception:  # noqa: BLE001 — ver el docstring
+        log.exception("No se pudieron registrar en el padrón los pacientes de la carga")
+        await db.rollback()
+        return 0
 
 
 async def crear_afiliado(db: AsyncSession, payload: AfiliadoCreate, usuario: str) -> Afiliado:

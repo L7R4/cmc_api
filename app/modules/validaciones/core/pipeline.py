@@ -15,6 +15,7 @@ from app.modules.facturacion.service import (
     VALIDACION_RECHAZOS,
     _cleanup_factura_si_vacia,
     exigir_no_honorarios_individuales,
+    registrar_afiliados_nuevos,
 )
 from app.modules.validaciones import obras
 from app.modules.validaciones.core.consultas import _descripciones
@@ -24,6 +25,7 @@ from app.modules.validaciones.core.entrada import parsear_entrada
 from app.modules.validaciones.core.grabado import (
     DETALLE_ACTIVO,
     DETALLE_FUERA_DE_FACTURA,
+    ESTADOS_FACTURABLES,
     grabar_prestacion,
     to_dict,
 )
@@ -111,6 +113,13 @@ async def crear_prestacion(
 
     salida = to_dict(fila, resultado.precio.descripcion or "")
     await enriquecer(db, [fila], [salida])
+
+    # El paciente autorizado entra al padrón, para encontrarlo en la carga de facturación.
+    # Va al final: ver `registrar_afiliados_nuevos`.
+    if resultado.estado in ESTADOS_FACTURABLES:
+        await registrar_afiliados_nuevos(
+            db, [(resultado.nro_afiliado, resultado.nombre_afiliado)], str(usuario_carga),
+        )
     return salida
 
 

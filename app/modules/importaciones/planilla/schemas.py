@@ -20,6 +20,7 @@ class FilaPlanilla(BaseModel):
     nro_socio: str = ""
     matricula: str = ""
     clinica: str = ""
+    fecha_prescripcion: str = ""
     fecha: str = ""
     autorizacion: str = ""
     codigo: str = ""
@@ -73,6 +74,8 @@ class FilaPlanillaResultado(BaseModel):
     codigo: str = ""
     descripcion: str = ""
     fecha: Optional[datetime.date] = None
+    # Sólo en las O.S. que la usan (ver `facturacion.service.OBRAS_CON_FECHA_PRESCRIPCION`).
+    fecha_prescripcion: Optional[datetime.date] = None
     afiliado: str = ""
     cantidad: int = 1
     importe_total: Decimal = Decimal("0.00")

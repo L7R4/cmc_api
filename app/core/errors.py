@@ -40,10 +40,33 @@ def _rid(request: Request) -> str:
     return rid
 
 
+# 1205 = se cansó de esperar un bloqueo, 1213 = deadlock: MySQL deshace la transacción entera.
+_CHOQUE_DE_BLOQUEOS = {1205, 1213}
+
+
+def _codigo_mysql(exc: SQLAlchemyError):
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", None) or ()
+    return args[0] if args and isinstance(args[0], int) else None
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(SQLAlchemyError)
     async def _sqlalchemy_error(request: Request, exc: SQLAlchemyError):
         rid = _rid(request)
+        if _codigo_mysql(exc) in _CHOQUE_DE_BLOQUEOS:
+            # Dos pedidos tocando los mismos datos a la vez (por ejemplo, el mismo pago desde dos pestañas): la base
+            # deshizo uno. No es una falla del sistema y no cambió nada: se avisa claro en vez de un 500.
+            logger.warning("choque de bloqueos en %s %s: %s", request.method, request.url.path, exc.orig)
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": "Otra persona o pestaña está modificando estos mismos datos en este momento. "
+                              "No se guardó nada: esperá unos segundos, recargá la página y volvé a intentar.",
+                    "request_id": rid,
+                },
+                headers={"X-Request-ID": rid},
+            )
         logger.exception(
             "error de base de datos en %s %s", request.method, request.url.path
         )

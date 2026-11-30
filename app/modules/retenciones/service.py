@@ -42,6 +42,7 @@ from app.db.models import (
     SocioDescuento,
 )
 from app.modules.deducciones.helpers import NRO_COLEGIO_GANANCIAS, _base_retenciones_por_medico_en_pago
+from app.common.cbu import es_cuit_valido
 from app.modules.retenciones.calculo import (
     CERO,
     Escala,
@@ -274,6 +275,47 @@ async def recalcular_retencion_ganancias(db: AsyncSession, pago: Pago) -> dict:
     return {"socios": len(alcanzados), "con_retencion": con_retencion, "total": str(total)}
 
 
+async def socios_ganancias_sin_cuit(db: AsyncSession, pago: Pago) -> list[dict]:
+    """
+    Socios del pago a los que se les retiene Ganancias y no tienen un CUIT válido (vacío, incompleto o con el dígito
+    verificador mal). Se les retiene igual, con la escala de persona humana, y no se pueden juntar con otros socios
+    del mismo contribuyente: el pago lo avisa para que corrijan el CUIT en la ficha antes de cerrar (H-013).
+    Pago abierto: los asignados al concepto 300 que participan hoy. Cerrado: los que tienen su cuenta en el pago.
+    """
+    concepto = await concepto_ganancias(db)
+    if concepto is None:
+        return []
+    if pago.estado == "A":
+        asignados = set((await db.execute(
+            select(SocioDescuento.medico_id).where(
+                SocioDescuento.descuento_id == concepto.id, SocioDescuento.fecha_baja.is_(None)
+            )
+        )).scalars().all())
+        ids = asignados & set(await _base_retenciones_por_medico_en_pago(db, pago.id))
+    else:
+        ids = set((await db.execute(
+            select(RetencionGanancias.medico_id).where(RetencionGanancias.pago_id == pago.id)
+        )).scalars().all())
+    if not ids:
+        return []
+    filas = (await db.execute(
+        select(ListadoMedico.ID, ListadoMedico.NRO_SOCIO, ListadoMedico.NOMBRE, ListadoMedico.CUIT)
+        .where(ListadoMedico.ID.in_(ids))
+        .order_by(ListadoMedico.NOMBRE)
+    )).all()
+    return [
+        {
+            "medico_id": m.ID,
+            "nro_socio": m.NRO_SOCIO,
+            "nombre": (m.NOMBRE or "").strip(),
+            "cuit": (m.CUIT or "").strip() or None,
+            "motivo": "No tiene CUIT cargado" if not (m.CUIT or "").strip() else "El CUIT no es válido",
+        }
+        for m in filas
+        if not es_cuit_valido(m.CUIT)
+    ]
+
+
 async def _quitar_deduccion(db: AsyncSession, fila: Optional[RetencionGanancias], ded: Deduccion) -> None:
     """Borra la deducción de Ganancias de un pago abierto que ya no corresponde (nunca se cobró)."""
     if fila is not None:
@@ -353,6 +395,7 @@ async def listado_mensual(db: AsyncSession, anio: int, mes: int) -> dict:
                 "nro_socio": med.NRO_SOCIO if med else None,
                 "nombre": (med.NOMBRE or "").strip() if med else "",
                 "cuit": med.CUIT if med else None,
+                "cuit_valido": es_cuit_valido(med.CUIT) if med else False,
                 "tipo_sujeto": v["tipo_sujeto"] if v else tipo_sujeto(med.CUIT if med else None, bool(med.es_organizacion) if med else False),
                 "honorarios": v["honorarios"] if v else CERO,
                 "gastos": v["gastos"] if v else CERO,

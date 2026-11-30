@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import HTTPException
-from sqlalchemy import and_, case, delete, func, literal, or_, select
+from sqlalchemy import and_, case, delete, func, literal, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.cbu import es_cbu_valido, es_cuit_valido, es_santander, solo_digitos
@@ -1275,6 +1275,20 @@ def _clasificar_para_informe(medio_cobro: Optional[str], cbu_santander, cbu_otro
     return (f"{base}_30" if cuit_limpio.startswith("30") else base), None, cbu, cuit_limpio
 
 
+async def congelar_datos_de_cobro(db: AsyncSession, pago_id: int) -> int:
+    """Copia a cada resumen del pago el CBU, el CUIT y el medio de cobro que el socio tiene ahora en su ficha (H-020).
+    Se llama al marcar el pago como pagado: desde ahí los archivos del banco salen de esta copia y un archivo bajado
+    días después sigue diciendo lo que se transfirió. Antes (pago cerrado sin pagar) valen los de la ficha, así una
+    corrección llega al archivo antes de transferir. Sin commit. Devuelve cuántos resúmenes congeló."""
+    r = await db.execute(text(
+        "UPDATE pago_medico pm JOIN listado_medico m ON m.ID = pm.medico_id "
+        "SET pm.cobro_medio = m.medio_cobro, pm.cobro_cbu_santander = m.cbu_santander, "
+        "    pm.cobro_cbu_otro_banco = m.cbu_otro_banco, pm.cobro_cuit = m.CUIT "
+        "WHERE pm.pago_id = :p"
+    ), {"p": pago_id})
+    return r.rowcount
+
+
 async def informe_pago(db: AsyncSession, pago_id: int, tipo: str) -> dict:
     """Socios del pago que van en un archivo del banco (ver TIPOS_INFORME).
 
@@ -1282,6 +1296,8 @@ async def informe_pago(db: AsyncSession, pago_id: int, tipo: str) -> dict:
     * Solo neto > 0: el que cobra cero no va en ningún archivo.
     * `resumen` trae la cantidad y el total de TODOS los archivos, para que la pantalla
       avise cuántos observados hay sin tener que pedirlos.
+    * Pago pagado: CBU, CUIT y medio de cobro son los congelados al pagarlo (congelar_datos_de_cobro); si un
+      resumen no los tiene (pagos anteriores al cambio), los de la ficha. Pago cerrado: los de la ficha.
     """
     if tipo not in TIPOS_INFORME:
         raise HTTPException(400, f"Tipo de informe inválido: {tipo}")
@@ -1297,10 +1313,12 @@ async def informe_pago(db: AsyncSession, pago_id: int, tipo: str) -> dict:
             ListadoMedico.ID.label("medico_id"),
             ListadoMedico.NRO_SOCIO.label("nro_socio"),
             ListadoMedico.NOMBRE.label("nombre"),
-            ListadoMedico.CUIT.label("cuit"),
-            ListadoMedico.cbu_santander.label("cbu_santander"),
-            ListadoMedico.cbu_otro_banco.label("cbu_otro_banco"),
-            ListadoMedico.medio_cobro.label("medio_cobro"),
+            # Congelados se usan los cuatro juntos (cobro_medio no es NULL); si no, los cuatro de la ficha.
+            case((PagoMedico.cobro_medio.is_not(None), PagoMedico.cobro_cuit), else_=ListadoMedico.CUIT).label("cuit"),
+            case((PagoMedico.cobro_medio.is_not(None), PagoMedico.cobro_cbu_santander), else_=ListadoMedico.cbu_santander).label("cbu_santander"),
+            case((PagoMedico.cobro_medio.is_not(None), PagoMedico.cobro_cbu_otro_banco), else_=ListadoMedico.cbu_otro_banco).label("cbu_otro_banco"),
+            func.coalesce(PagoMedico.cobro_medio, ListadoMedico.medio_cobro).label("medio_cobro"),
+            PagoMedico.cobro_medio.is_not(None).label("congelado"),
             PagoMedico.neto_a_pagar.label("neto_a_pagar"),
         )
         .select_from(PagoMedico)
@@ -1341,6 +1359,8 @@ async def informe_pago(db: AsyncSession, pago_id: int, tipo: str) -> dict:
     return {
         "pago_id": pago_id,
         "tipo": tipo,
+        # «al_pagar»: los datos de cobro son los del momento en que se marcó pagado; «ficha»: los de hoy.
+        "datos_de_cobro": "al_pagar" if rows and all(r["congelado"] for r in rows) else "ficha",
         "total_neto": total_neto,
         "cantidad": len(medicos),
         "medicos": medicos,
@@ -1410,3 +1430,29 @@ async def generar_todos_recibos(
         recibos.append(recibo)
     await db.flush()
     return recibos
+
+
+async def recibos_desactualizados(db: AsyncSession, pago: Pago, recibos: list[Recibo]) -> set[int]:
+    """
+    medico_id de los recibos sin emitir de un pago ABIERTO que ya no coinciden con el pago de hoy: su resumen
+    (bruto, débitos, créditos, deducciones, neto…) es otro porque después de generarlos entró o salió una
+    factura, un lote, una deducción, etc., o el socio ya no participa del pago (H-006).
+    Sólo lee: la pestaña Recibos lo usa para actualizarlos. Con el pago cerrado los recibos ya salen del cierre.
+    """
+    if pago.estado != "A":
+        return set()
+    borradores = [r for r in recibos if r.estado in ("en_revision", "liquidado")]
+    if not borradores:
+        return set()
+    presentes = await _medicos_en_pago(db, pago.id)
+    dentro = {r.medico_id for r in borradores} & presentes
+    ctx = await _precargar_ctx(db, pago.id, pago, dentro, con_resumenes=False) if dentro else None
+    viejos: set[int] = set()
+    for r in borradores:
+        if r.medico_id not in dentro:
+            viejos.add(r.medico_id)
+            continue
+        doc = (await refrescar_detalle_medico(db, pago.id, r.medico_id, pago=pago, guardar=False, ctx=ctx))[r.medico_id]
+        if (r.detalle_json or {}).get("resumen") != doc["resumen"]:
+            viejos.add(r.medico_id)
+    return viejos

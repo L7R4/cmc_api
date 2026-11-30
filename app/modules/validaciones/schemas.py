@@ -142,5 +142,6 @@ class CodigoOut(BaseModel):
 class PrestadorOut(BaseModel):
     nro_socio: int
     nombre: str
-    matricula: int
+    # Una cuenta del personal (administración, liquidación) no tiene matrícula: antes daba 500 (H-025).
+    matricula: Optional[int] = None
     categoria: str

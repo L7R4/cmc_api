@@ -66,7 +66,7 @@ MOTIVOS_ELIMINACION_API = (*MOTIVOS_ELIMINACION, MOTIVO_EQUIPO_EDITADO)
 # `validacion_respuesta` quedan afuera a propósito: son JSON grandes.
 CAMPOS_SEGUIDOS = (
     "cod_med", "cod_clinica", "cod_nom", "nomenclador_id", "fecha_practica",
-    "dni_p", "nom_ape_p", "autorizacion", "nro_orden", "cantidad", "sesion", "porc",
+    "fecha_prescripcion", "dni_p", "nom_ape_p", "autorizacion", "nro_orden", "cantidad", "sesion", "porc",
     "via", "tipo", "manual", "honorarios", "gastos", "ayudante", "coseguro",
     "importe_total", "cod_obr", "periodo", "version", "grupo_equipo_id", "sin_valorizar",
 )

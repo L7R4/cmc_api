@@ -91,6 +91,26 @@ TPO_FUNCION_PEDIATRA = "P"
 TIPO_PRESTADOR_PEDIATRA = "Pediatra"
 MAX_PEDIATRAS = 1
 
+# O.S. que además de la fecha de práctica llevan «Fecha de prescripción», obligatoria
+# (OSSEG 426 y OSSEG Complementaria 271, decisión usuario 2026-11-29). En el resto no se
+# pide y la columna queda NULL. El front tiene la misma lista (`facturacion/constants.ts`).
+OBRAS_CON_FECHA_PRESCRIPCION: frozenset[str] = frozenset({"426", "271"})
+
+
+def exige_fecha_prescripcion(cod_obra) -> bool:
+    return str(cod_obra or "").strip().lstrip("0") in OBRAS_CON_FECHA_PRESCRIPCION
+
+
+def fecha_prescripcion_de(cod_obra, fecha: Optional[datetime.date]) -> Optional[datetime.date]:
+    """La fecha de prescripción que lleva una fila de la O.S. `cod_obra`: 422 si la exige
+    y no vino; `None` si no la usa, aunque haya venido una."""
+    if not exige_fecha_prescripcion(cod_obra):
+        return None
+    if fecha is None:
+        raise HTTPException(422, f"La obra social {cod_obra} exige la fecha de prescripción.")
+    return fecha
+
+
 # Estados de la cabecera `facturacion`:
 #   "A" = abierta (período en carga; se crea al cargar la primera prestación).
 #   "C" = cerrada (período liquidable). Los históricos importados de CMC usaban
@@ -2163,6 +2183,9 @@ async def preparar_equipo(
             # NULL cuando el operador no la cargó (carga por cantidad) — no se rellena
             # con el primer día del período, eso solo se usaba para cotizar (arriba).
             fecha_practica=item.fecha_practica,
+            # Cada integrante del equipo trae la suya (el formulario copia la de la
+            # cabecera, como la de práctica): acá no se hereda ni se inventa.
+            fecha_prescripcion=fecha_prescripcion_de(cod_obra, item.fecha_prescripcion),
             autorizacion=item.autorizacion,
             porc=item.porcentaje,
             estado="A",
@@ -2533,6 +2556,7 @@ async def obtener_factura_detalle(db: AsyncSession, factura_id: int) -> dict:
             "periodo": r.periodo,
             "autorizacion": r.autorizacion,
             "fecha_practica": r.fecha_practica,
+            "fecha_prescripcion": r.fecha_prescripcion,
             "created": r.created,
             "codigo": r.cod_nom,
             "nro_afiliado": r.dni_p,
@@ -3259,6 +3283,7 @@ async def editar_prestacion(
             "sesion": "sesion",
             "porcentaje": "porc",
             "fecha_practica": "fecha_practica",
+            "fecha_prescripcion": "fecha_prescripcion",
             "tipo_calculo": "manual",
             "honorarios": "honorarios",
             "gastos": "gastos",
@@ -3268,6 +3293,11 @@ async def editar_prestacion(
         for src, dst in simples.items():
             if src in data:
                 setattr(row, dst, data[src])
+
+        # Con el estado ya aplicado: en las O.S. que la exigen no se guarda sin ella
+        # (tampoco una fila vieja que no la tenía, ni una que se mueve hacia esas O.S.);
+        # al salir de ellas queda NULL.
+        row.fecha_prescripcion = fecha_prescripcion_de(row.cod_obr, row.fecha_prescripcion)
 
         # Mismo gate que en la carga, con el estado ya aplicado: si el médico cambió el
         # código por uno que exige autorización, lo movió a otra OS, o borró el número,

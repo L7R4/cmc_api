@@ -35,6 +35,9 @@ COLUMNAS: tuple[Columna, ...] = (
             "Sólo el número (NRO_SOCIO) de la clínica, como figura en el listado de médicos. Obligatorio en SANATORIO; "
             "en HONORARIOS INDIVIDUALES es el lugar donde se hizo la prestación (opcional). Tiene que estar marcada "
             "como clínica/organización en el sistema.", "9882"),
+    Columna("FECHA_PRESCRIPCION", False, 21, "DD/MM/YYYY",
+            "Fecha de prescripción (dd/mm/aaaa). Obligatoria sólo en las obras sociales 426 y 271; en las demás "
+            "se deja vacía (si se completa, no se guarda).", "05/09/2026"),
     Columna("FECHA", False, 12, "DD/MM/YYYY",
             "Fecha de la práctica (dd/mm/aaaa). Vacía: se cotiza con la fecha de hoy y la fila queda sin fecha.", "08/09/2026"),
     Columna("AUTORIZACION", False, 14, "@",

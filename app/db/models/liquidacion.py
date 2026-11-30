@@ -257,6 +257,13 @@ class PagoMedico(AuditMixin, Base):
     )
     detalle_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
 
+    # Datos de cobro del socio copiados de su ficha al marcar el pago como pagado (H-020): los archivos del banco de
+    # un pago pagado salen de acá y no de la ficha de hoy. NULL mientras el pago no está pagado (vale la ficha).
+    cobro_medio: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    cobro_cbu_santander: Mapped[Optional[str]] = mapped_column(String(22), nullable=True)
+    cobro_cbu_otro_banco: Mapped[Optional[str]] = mapped_column(String(22), nullable=True)
+    cobro_cuit: Mapped[Optional[str]] = mapped_column(String(12), nullable=True)
+
     pago: Mapped[Optional["Pago"]] = relationship(back_populates="pagos_medico")
     recibos: Mapped[list["Recibo"]] = relationship(back_populates="pago_medico")
 

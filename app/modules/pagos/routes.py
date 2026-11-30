@@ -1,4 +1,3 @@
-import datetime
 from decimal import Decimal
 from typing import List, Optional
 
@@ -6,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.common.dates import ahora_utc
 from app.db.database import get_db
 from app.db.models import (
     Liquidacion,
@@ -18,6 +18,7 @@ from app.db.models import (
 from app.modules.deducciones.helpers import _medicos_en_pago
 from app.modules.liquidacion.service import factura_en_pago, lotes_sin_cobertura, sacar_lotes_del_pago
 from app.modules.pagos.schemas import (
+    AvisosPagoRead,
     EditarEstadoRecibosPayload,
     EliminarRecibosPayload,
     GenerarRecibosPayload,
@@ -37,14 +38,17 @@ from app.modules.deducciones.service import (
     quitar_saldos_deudores_del_pago,
 )
 from app.modules.pagos.service import (
+    congelar_datos_de_cobro,
     generar_recibo_medico,
     generar_todos_recibos,
     informe_pago,
     recalcular_totales_pago,
+    recibos_desactualizados,
     _precargar_ctx,
     refrescar_detalle_medico,
     vista_previa_pago,
 )
+from app.modules.retenciones.service import socios_ganancias_sin_cuit
 from app.services.deducciones_update import (
     marcar_deducciones_aplicadas,
     revertir_deducciones_al_reabrir,
@@ -72,6 +76,16 @@ from app.services.lote_ajuste_rollback import rollback_lotes_pago
 from app.services.liquidaciones_rollback import rollback_liquidaciones_pago, rollback_recibos_pago
 
 router = APIRouter()
+
+
+async def _pago_bloqueado(db: AsyncSession, pago_id: int) -> Pago:
+    """El pago con su fila bloqueada (SELECT ... FOR UPDATE) hasta el commit, o 404. Cerrar, reabrir y marcar como
+    pagado lo toman primero: dos pedidos sobre el mismo pago se hacen uno después del otro y el segundo ve el
+    estado que dejó el primero."""
+    pago = await db.get(Pago, pago_id, with_for_update=True, populate_existing=True)
+    if not pago:
+        raise HTTPException(404, "Pago no encontrado")
+    return pago
 
 
 def _enrich_pago(pago: Pago, totales: dict) -> PagoRead:
@@ -303,11 +317,11 @@ async def eliminar_pago(pago_id: int, db: AsyncSession = Depends(get_db)):
 # ================================================
 @router.post("/{pago_id}/cerrar", status_code=200)
 async def cerrar_pago(pago_id: int, db: AsyncSession = Depends(get_db)):
-    pago = await db.get(Pago, pago_id)
-    if not pago:
-        raise HTTPException(404, "Pago no encontrado")
+    # Bloquea la fila del pago hasta el commit: si otra pestaña lo está cerrando, esta espera a que termine y
+    # después ve el pago ya cerrado (409 claro) en vez de chocar con ella a mitad de camino.
+    pago = await _pago_bloqueado(db, pago_id)
     if pago.estado != "A":
-        raise HTTPException(409, "El pago ya está cerrado")
+        raise HTTPException(409, "El pago ya está cerrado (puede que lo haya cerrado otra persona o pestaña). Recargá la página.")
 
     # 0. Dejar las deducciones al día: cuotas y deudas pendientes de los médicos del pago,
     #    porcentuales y vista previa. Antes dependía de un botón que nadie tenía a mano.
@@ -333,7 +347,7 @@ async def cerrar_pago(pago_id: int, db: AsyncSession = Depends(get_db)):
     prestaciones_liquidadas = await marcar_prestaciones_liquidadas(db, pago_id)
 
     pago.estado = "C"
-    pago.cierre_timestamp = datetime.datetime.now()
+    pago.cierre_timestamp = ahora_utc()  # en UTC, como created_at (H-019)
     await db.flush()
 
     # 5. Resumen de cada médico con lo realmente aplicado y recibos al día (liquidado),
@@ -368,11 +382,9 @@ async def cerrar_pago(pago_id: int, db: AsyncSession = Depends(get_db)):
 # ================================================
 @router.post("/{pago_id}/reabrir", response_model=PagoRead)
 async def reabrir_pago(pago_id: int, db: AsyncSession = Depends(get_db)):
-    pago = await db.get(Pago, pago_id)
-    if not pago:
-        raise HTTPException(404, "Pago no encontrado")
+    pago = await _pago_bloqueado(db, pago_id)
     if pago.estado == "A":
-        raise HTTPException(409, "El pago ya está abierto")
+        raise HTTPException(409, "El pago ya está abierto (puede que lo haya reabierto otra persona o pestaña). Recargá la página.")
     if pago.estado == "P":
         raise HTTPException(409, "No se puede reabrir un pago marcado como pagado")
 
@@ -420,6 +432,10 @@ async def reabrir_pago(pago_id: int, db: AsyncSession = Depends(get_db)):
 
     pago.estado = "A"
     pago.cierre_timestamp = None
+    await db.flush()
+    # Las deducciones que el cierre dejó pendientes (cobradas en parte) vuelven a entrar al pago ahora, como al
+    # abrirlo: si no, el total del pago reabierto salía distinto hasta el próximo refresco (H-017).
+    await generar_y_recalcular_porcentuales(db, pago_id)
     await db.commit()
     await db.refresh(pago)
     totales = await recalcular_totales_pago(db, pago_id)
@@ -437,11 +453,9 @@ async def marcar_pagado(pago_id: int, db: AsyncSession = Depends(get_db)):
 
     Un recibo emitido es un recibo pagado: se le paga siempre a todos juntos.
     """
-    pago = await db.get(Pago, pago_id)
-    if not pago:
-        raise HTTPException(404, "Pago no encontrado")
+    pago = await _pago_bloqueado(db, pago_id)
     if pago.estado == "P":
-        raise HTTPException(409, "El pago ya está marcado como pagado")
+        raise HTTPException(409, "El pago ya está marcado como pagado (puede que lo haya hecho otra persona o pestaña). Recargá la página.")
     if pago.estado != "C":
         raise HTTPException(409, "Solo se puede marcar como pagado un pago cerrado")
 
@@ -455,12 +469,14 @@ async def marcar_pagado(pago_id: int, db: AsyncSession = Depends(get_db)):
             if e.status_code != 404:
                 raise
 
-    ahora = datetime.datetime.now()
+    ahora = ahora_utc()
     await db.execute(
         update(Recibo)
         .where(Recibo.pago_id == pago_id, Recibo.estado != "emitido")
         .values(estado="emitido", emision_timestamp=ahora)
     )
+    # Los archivos del banco quedan fijos con el CBU, el CUIT y el medio de cobro de hoy (H-020).
+    await congelar_datos_de_cobro(db, pago_id)
 
     pago.estado = "P"
     await db.commit()
@@ -528,6 +544,21 @@ async def vista_previa_pago_endpoint(pago_id: int, db: AsyncSession = Depends(ge
 
 
 # ================================================
+# GET /pagos/{pago_id}/avisos — Lo que hay que mirar antes de cerrar
+# ================================================
+@router.get("/{pago_id}/avisos", response_model=AvisosPagoRead)
+async def avisos_pago(pago_id: int, db: AsyncSession = Depends(get_db)):
+    """
+    Advertencias del pago que no frenan nada pero conviene resolver antes de cerrar:
+    - ganancias_sin_cuit: socios a los que se les retiene Ganancias sin un CUIT válido (H-013).
+    """
+    pago = await db.get(Pago, pago_id)
+    if not pago:
+        raise HTTPException(404, "Pago no encontrado")
+    return {"ganancias_sin_cuit": await socios_ganancias_sin_cuit(db, pago)}
+
+
+# ================================================
 # POST /pagos/{pago_id}/recibos/generar — Generar/actualizar recibos
 # ================================================
 @router.post("/{pago_id}/recibos/generar", response_model=List[ReciboRead], status_code=200)
@@ -579,7 +610,12 @@ async def listar_recibos(
         stmt = stmt.where(Recibo.medico_id == medico_id)
     stmt = stmt.order_by(Recibo.medico_id)
     rows = (await db.execute(stmt)).scalars().all()
-    return rows
+    pago = await db.get(Pago, pago_id)
+    viejos = await recibos_desactualizados(db, pago, rows) if pago else set()
+    return [
+        ReciboRead.model_validate(r).model_copy(update={"desactualizado": r.medico_id in viejos})
+        for r in rows
+    ]
 
 
 # ================================================

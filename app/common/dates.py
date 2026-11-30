@@ -1,5 +1,5 @@
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Optional, Tuple, Union
 
 _PERIODO_RX = re.compile(r"^\s*(\d{4})[-/]?(\d{1,2})\s*$")
@@ -96,3 +96,10 @@ def _parse_fecha_to_yyyy_mm_dd(s: Optional[str]) -> Optional[str]:
         return dt.strftime("%Y-%m-%d")
     except Exception:
         return None
+
+
+def ahora_utc() -> datetime:
+    """El instante actual en UTC y sin zona, como se guardan las fechas con hora en la base: las que pone MySQL
+    (CURRENT_TIMESTAMP de created_at) y las del login. No depende de la zona horaria del contenedor; la pantalla
+    las muestra en hora de Corrientes. Para cierres de pago, emisión de recibos y demás marcas de tiempo."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)

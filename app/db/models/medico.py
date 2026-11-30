@@ -1,9 +1,10 @@
 import datetime
+import re
 from typing import Optional
 
 from sqlalchemy import JSON, Boolean, Column, Date, DateTime, Enum, ForeignKey, Index, Integer, String, text
 from sqlalchemy.dialects.mysql import INTEGER
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 from sqlalchemy.sql import func
 
 from app.db.base import Base
@@ -54,6 +55,14 @@ class ListadoMedico(Base):
     TIPO_DOC: Mapped[str] = mapped_column(String(3, 'utf8_spanish2_ci'), nullable=False, server_default=text("'DNI'"))
     DOCUMENTO: Mapped[str] = mapped_column(String(8, 'utf8_spanish2_ci'), nullable=False, server_default=text("'0'"))
     CUIT: Mapped[str] = mapped_column(String(12, 'utf8_spanish2_ci'), nullable=False, server_default=text("'0'"))
+
+    @validates("CUIT")
+    def _cuit_solo_numeros(self, _clave, valor):
+        """El CUIT se guarda sólo con sus 11 números, sin guiones ni puntos, venga de la pantalla que venga: con
+        guiones («20-12345678-9», 13 caracteres) no entraba en la columna y se cortaba el último dígito (H-014).
+        Vacío queda en '0', como el resto de la tabla."""
+        return re.sub(r"\D", "", str(valor or "")) or "0"
+
     ANSSAL: Mapped[int] = mapped_column(INTEGER(11), nullable=False, server_default=text("'0'"))
     MALAPRAXIS: Mapped[str] = mapped_column(String(100, 'utf8_spanish2_ci'), nullable=False, server_default=text("'A'"))
     MONOTRIBUTISTA: Mapped[str] = mapped_column(String(2, 'utf8_spanish2_ci'), nullable=False, server_default=text("'NO'"))

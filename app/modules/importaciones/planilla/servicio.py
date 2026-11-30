@@ -140,7 +140,7 @@ _FECHA_ISO = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})")
 _FECHA_LATINA = re.compile(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{4})")
 
 
-def _fecha(valor: str) -> Optional[datetime.date]:
+def _fecha(valor: str, nombre: str = "FECHA") -> Optional[datetime.date]:
     v = (valor or "").strip()
     if not v or v == "-":
         return None
@@ -150,12 +150,12 @@ def _fecha(valor: str) -> Optional[datetime.date]:
     else:
         m = _FECHA_LATINA.match(v)
         if not m:
-            raise ValueError(f"FECHA «{v}» no es una fecha (usá dd/mm/aaaa).")
+            raise ValueError(f"{nombre} «{v}» no es una fecha (usá dd/mm/aaaa).")
         dia, mes, anio = (int(x) for x in m.groups())
     try:
         return datetime.date(anio, mes, dia)
     except ValueError:
-        raise ValueError(f"FECHA «{v}» no es una fecha válida.")
+        raise ValueError(f"{nombre} «{v}» no es una fecha válida.")
 
 
 # ── Una fila ya leída ────────────────────────────────────────────────────────
@@ -173,6 +173,7 @@ class _Fila:
     nro_socio: Optional[int] = None
     clinica: Optional[int] = None
     fecha: Optional[datetime.date] = None
+    fecha_prescripcion: Optional[datetime.date] = None
     cantidad: int = 1
     sesion: int = 1
     porcentaje: int = 100
@@ -222,6 +223,7 @@ def _leer(fila: _Fila) -> None:
         fila.porcentaje = _entero(f.porcentaje, "PORCENTAJE") or 100
         fila.clinica = _entero(f.clinica, "CLINICA")
         fila.fecha = _fecha(f.fecha)
+        fila.fecha_prescripcion = _fecha(f.fecha_prescripcion, "FECHA_PRESCRIPCION")
 
         via = _norm(f.via)
         if via and via not in VIAS:
@@ -359,6 +361,7 @@ def _armar_item(fila: _Fila, socios: dict[int, ListadoMedico]) -> None:
             cod_medico_ejecutor=ejecutor,
             cod_clinica=cod_clinica,
             fecha_practica=fila.fecha,
+            fecha_prescripcion=fila.fecha_prescripcion,
             autorizacion=f.autorizacion.strip() or None,
             dni_paciente=f.nro_afiliado.strip() or None,
             nombre_paciente=f.afiliado.strip()[:100] or None,
@@ -461,6 +464,8 @@ async def procesar(
             _leer(fila)
             r.cantidad = fila.cantidad
             r.fecha = fila.fecha
+            if fact.exige_fecha_prescripcion(cod_obra):
+                r.fecha_prescripcion = fila.fecha_prescripcion
         filas.append(fila)
     vivas = [x for x in filas if x.r.resultado != DESCARTADA]
 
@@ -601,6 +606,8 @@ async def _preparar_grupo(
             x.r.aviso = _unir(x.r.aviso, "Sin paciente.")
         if nuevos and row.dni_p in nuevos:
             x.r.aviso = _unir(x.r.aviso, f"El afiliado {row.dni_p} no está en el padrón: se registra al importar.")
+        if x.fecha_prescripcion and not fact.exige_fecha_prescripcion(cod_obra):
+            x.r.aviso = _unir(x.r.aviso, "Esta obra social no usa fecha de prescripción: no se guarda.")
         x.r.resultado = GRABABLE
     if len(g.filas) > 1:
         pacientes = {_paciente_key(r.dni_p, r.nom_ape_p) for r in g.prep.filas}

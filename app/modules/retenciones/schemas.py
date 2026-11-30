@@ -15,6 +15,8 @@ class RetencionGananciasFila(_ConImportes):
     nro_socio: Optional[int] = None
     nombre: str
     cuit: Optional[str] = None
+    # Sin CUIT o con uno inválido se le retiene como persona humana y no se junta con otros socios (H-013).
+    cuit_valido: bool = True
     tipo_sujeto: str
     honorarios: Decimal
     gastos: Decimal

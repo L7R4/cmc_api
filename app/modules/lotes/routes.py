@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -137,6 +137,21 @@ def _porcentaje_del_item(valor) -> Decimal:
     if valor is None:
         return Decimal("100.00")
     return validar_porcentaje_pago(valor)
+
+
+def _exigir_importe_tras_porcentaje(honorarios, gastos, porcentaje: Decimal) -> None:
+    """422 si con su % de pago el ítem queda en $0,00 al entrar al pago: el % se aplica a honorarios y gastos por
+    separado y redondea al centavo (como _aplicar_porcentaje_a_ajustes), así que un ítem chico con un % chico se
+    borraba sin aviso (H-009)."""
+    q = Decimal("0.01")
+    h = (Decimal(honorarios or 0) * porcentaje / 100).quantize(q, ROUND_HALF_UP)
+    g = (Decimal(gastos or 0) * porcentaje / 100).quantize(q, ROUND_HALF_UP)
+    if h + g <= 0:
+        raise HTTPException(
+            422,
+            f"Con el {porcentaje.normalize():f} % de pago este ítem queda en $0,00 al entrar al pago. "
+            "Subí el importe o el porcentaje.",
+        )
 
 
 async def _validar_ajuste(
@@ -501,8 +516,10 @@ async def listar_lotes_enriquecidos(
             FacturacionCMC,
             or_(
                 FacturacionCMC.id_prestaciones == LoteAjuste.factura_id,
-                # Lotes anteriores a factura_id: se muestran todas las facturas del período.
+                # Lotes anteriores a factura_id: se muestran todas las facturas del período. Un lote «sin factura» no
+                # es de ninguna factura: no se le busca (antes mostraba la de su obra social y período, H-008).
                 (LoteAjuste.factura_id.is_(None))
+                & (LoteAjuste.tipo != "sin_factura")
                 & (cast(FacturacionCMC.cod_obr, String) == cast(LoteAjuste.obra_social_id, String))
                 & (FacturacionCMC.periodo == periodo_expr)
                 & (FacturacionCMC.estado.in_(["C", "L", "LC"])),
@@ -751,6 +768,16 @@ async def cambiar_estado_lote(
         lote.estado = "L"
         pago_id_afectado = pago_abierto.id
         if porcentaje is not None:
+            # El % del lote pisa el de cada ítem: ninguno puede quedar en $0,00 con él (H-009).
+            for a in lote.ajustes or []:
+                try:
+                    _exigir_importe_tras_porcentaje(a.honorarios, a.gastos, porcentaje)
+                except HTTPException:
+                    raise HTTPException(
+                        422,
+                        f"Con el {porcentaje.normalize():f} % de pago el ítem #{a.id} del lote queda en $0,00. "
+                        "Subí su importe o usá otro porcentaje.",
+                    )
             await db.execute(update(Ajuste).where(Ajuste.lote_id == lote.id).values(porcentaje_pago=porcentaje))
         # Cada ajuste con un porcentaje de pago distinto de 100 se multiplica por el suyo (no por el de la factura).
         await aplicar_porcentaje_a_lote(db, lote)
@@ -853,6 +880,7 @@ async def crear_ajuste(
     )
 
     porcentaje_pago = _porcentaje_del_item(payload.porcentaje_pago)
+    _exigir_importe_tras_porcentaje(payload.honorarios, payload.gastos, porcentaje_pago)
 
     if lote.tipo == "sin_factura":
         if medico_id is None:
@@ -937,6 +965,7 @@ async def actualizar_ajuste(
         ajuste.observacion = payload.observacion
     if payload.porcentaje_pago is not None:
         ajuste.porcentaje_pago = _porcentaje_del_item(payload.porcentaje_pago)
+    _exigir_importe_tras_porcentaje(ajuste.honorarios, ajuste.gastos, Decimal(ajuste.porcentaje_pago or 100))
 
     await db.flush()
     await recalcular_totales_lote(db, lote_id)

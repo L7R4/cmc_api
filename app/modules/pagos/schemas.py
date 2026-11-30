@@ -86,9 +86,24 @@ class ReciboRead(BaseModel):
     estado: str
     emision_timestamp: Optional[datetime.datetime] = None
     detalle_json: Optional[Dict[str, Any]] = None
+    # Sólo con el pago abierto: el recibo (borrador) ya no coincide con el pago de hoy y hay que actualizarlo.
+    desactualizado: bool = False
 
     class Config:
         from_attributes = True
+
+
+class SocioSinCuitRead(BaseModel):
+    medico_id: int
+    nro_socio: Optional[int] = None
+    nombre: str
+    cuit: Optional[str] = None
+    motivo: str
+
+
+class AvisosPagoRead(BaseModel):
+    """Lo que el pago tiene que avisar antes de cerrarlo (y, ya cerrado, lo que quedó así)."""
+    ganancias_sin_cuit: List[SocioSinCuitRead] = []
 
 
 class GenerarRecibosPayload(BaseModel):
@@ -302,6 +317,8 @@ class InformeResumenItem(BaseModel):
 class InformePagoRead(BaseModel):
     pago_id: int
     tipo: str
+    # «al_pagar»: CBU, CUIT y medio de cobro congelados al marcar el pago como pagado; «ficha»: los de hoy (H-020).
+    datos_de_cobro: Literal["al_pagar", "ficha"] = "ficha"
     total_neto: Decimal
     cantidad: int
     medicos: List[InformeMedicoRow]

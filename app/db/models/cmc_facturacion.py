@@ -66,6 +66,10 @@ class DetalleFacturacionCMC(Base):
     # smallint y desbordaba). 0 = sentinel legacy "sin clínica" en las filas de CMC.
     cod_clinica: Mapped[Optional[int]] = mapped_column(BigInteger)
     fecha_practica: Mapped[Optional[datetime.date]] = mapped_column(Date)
+    # Fecha en que se prescribió la práctica. Sólo la piden las O.S. de
+    # `service.OBRAS_CON_FECHA_PRESCRIPCION` (426 y 271), donde es obligatoria; NULL en el
+    # resto y en las filas cargadas antes de que existiera el campo.
+    fecha_prescripcion: Mapped[Optional[datetime.date]] = mapped_column(Date)
     # 'S' cuando la prestación se hizo en una clínica (`cod_clinica` presente), sea la
     # clínica el prestador o sólo el ámbito. NULL si el médico factura solo. Reactivada
     # el 2026-07-31; los valores del histórico CMC ('C'/'P'/'L'…) son de otra semántica.

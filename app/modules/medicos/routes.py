@@ -986,14 +986,18 @@ async def add_especialidad(
     payload: dict = Body(...),
     db: AsyncSession = Depends(get_db),
 ):
-    id_colegio = int(payload["id_colegio"])
+    # Primero el médico y después el cuerpo: un id que no existe da 404 claro, y un cuerpo sin la especialidad, 422
+    # (antes los dos daban 500, H-025).
+    row = await _lock_medico(db, medico_id)
+    if not row:
+        raise HTTPException(404, f"No existe el médico con ID {medico_id}.")
+    try:
+        id_colegio = int(payload["id_colegio"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(422, "Falta «id_colegio»: el número de la especialidad que se quiere agregar.")
     n_res = payload.get("n_resolucion")
     f_res = payload.get("fecha_resolucion")
     adj_id = payload.get("adjunto_id")
-
-    row = await _lock_medico(db, medico_id)
-    if not row:
-        raise HTTPException(404, "Médico no encontrado")
     await _check_especialidad_exists(db, id_colegio)
 
     obj = parse_conceps_espec(row.conceps_espec)
@@ -1498,12 +1502,18 @@ async def admin_save_continue(
 ):
     # Sobre un legajo que ya existe, los datos de cobro los toca solo quien tiene
     # `medico:editar_bancario` (igual que en PUT /medicos/{id}); el alta no lo pide.
-    med = await save_medico_admin_draft(
-        db,
-        body,
-        medico_id=body.medico_id,
-        puede_editar_bancario=Scope.MEDICO_EDITAR_BANCARIO.value in (user.get("scopes") or []),
-    )
+    try:
+        med = await save_medico_admin_draft(
+            db,
+            body,
+            medico_id=body.medico_id,
+            puede_editar_bancario=Scope.MEDICO_EDITAR_BANCARIO.value in (user.get("scopes") or []),
+        )
+    except ValueError as e:
+        # El servicio avisa con ValueError; sin esto salía 500 (H-025).
+        if str(e) == "Médico no encontrado":
+            raise HTTPException(404, f"No existe el médico con ID {body.medico_id}.")
+        raise HTTPException(422, str(e))
     return {"medico_id": int(med.ID), "ok": True}
 
 

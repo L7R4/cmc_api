@@ -4395,12 +4395,14 @@ async def actividad_reciente(
     cod_obra: Optional[str] = None,
     periodo: Optional[str] = None,
     limit: int = 20,
+    dia: Optional[datetime.date] = None,
 ) -> list[dict]:
     """Feed de actividad administrativa: cierres de factura + cargas de
     prestaciones del Colegio (nunca del portal médico), intercalados por fecha
-    descendente. Dos SELECT topeados + merge en Python — el volumen es chico
-    (a lo sumo 2×limit filas), no es una agregación."""
-    limit = max(1, min(int(limit or 20), 100))
+    descendente. Dos SELECT + merge en Python: topeados por `limit`, o con todo
+    lo de `dia` si se pide un día."""
+    # Con `dia` no hay tope: `.limit(None)` no agrega LIMIT.
+    limit = None if dia else max(1, min(int(limit or 20), 100))
 
     F = FacturacionCMC
     cond_f = [F.estado.in_(FACTURA_ESTADOS_CERRADOS)]
@@ -4408,6 +4410,8 @@ async def actividad_reciente(
         cond_f.append(F.periodo == periodo)
     if cod_obra:
         cond_f.append(F.cod_obr == str(cod_obra))
+    if dia:
+        cond_f.append(F.fecha == dia)
     cierres = (await db.execute(
         select(F.usuario, F.fecha, F.cod_obr, F.periodo, F.id_prestaciones, F.importe)
         .where(and_(*cond_f))
@@ -4423,6 +4427,8 @@ async def actividad_reciente(
         cond_d.append(D.periodo == periodo)
     if cod_obra:
         cond_d.append(D.cod_obr == str(cod_obra))
+    if dia:
+        cond_d += [D.created >= dia, D.created < dia + datetime.timedelta(days=1)]
     cargas = (await db.execute(
         select(D.usuario, D.created, D.cod_obr, D.periodo, D.id_detalle_prestaciones, D.importe_total)
         .where(and_(*cond_d))
@@ -4461,4 +4467,5 @@ async def actividad_reciente(
         for usuario, creado, cod_obr, periodo_, id_, importe in cargas
     ]
     eventos.sort(key=lambda e: e["fecha"], reverse=True)
+    # `[:None]` devuelve la lista entera.
     return eventos[:limit]

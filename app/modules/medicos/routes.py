@@ -37,7 +37,7 @@ from app.core.passwords import HORAS_PASSWORD_PROVISORIA
 from app.db.database import get_db
 from app.db.models import (
     Deduccion, Conceptos, DetalleLiquidacion, Documento, Especialidad, Liquidacion, ListadoMedico,
-    DeduccionAplicacion, Pago, SolicitudRegistro
+    DeduccionAplicacion, Pago, SolicitudRegistro, DetalleFacturacionCMC
 )
 from app.modules.medicos.schemas import (
     DATE_KEYS, FIELD_MAP, AdminSaveContinueIn, AsignarEspecialidadIn, AsociarConceptoIn,
@@ -256,6 +256,7 @@ async def listar_medicos(
 @router.get("/all", response_model=List[MedicoBase])
 async def listar_medicos_full(
     request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     skip: int = Query(0, ge=0),
     limit: Optional[int] = Query(None, ge=1),
@@ -273,6 +274,8 @@ async def listar_medicos_full(
     vencimientos_hasta: Optional[str] = Query(None),
     especialidad_id: Optional[int] = Query(None, description="ID_COLEGIO_ESPE — busca en los 6 slots de especialidad"),
     solo_medicos: Optional[bool] = Query(None, description="True = sólo cuentas cuyo único rol es `medico` (sin admin ni otro personal)"),
+    facturan: Optional[bool] = Query(None, description="True = al menos una prestación activa en los últimos 12 períodos"),
+    con_total: bool = Query(False, description="Devuelve en X-Total-Count cuántos cumplen los filtros"),
 ):
     params = request.query_params
 
@@ -304,6 +307,18 @@ async def listar_medicos_full(
             filters.append(ListadoMedico.estado_cuenta == ESTADO_ACTIVO)
         elif estado == "inactivos":
             filters.append(ListadoMedico.estado_cuenta != ESTADO_ACTIVO)
+
+    if facturan:
+        # El período actual y los 11 anteriores, como YYYYMM.
+        meses = date.today().year * 12 + date.today().month - 1 - 11
+        desde_periodo = f"{meses // 12}{meses % 12 + 1:02d}"
+        D = DetalleFacturacionCMC
+        # Mismo criterio que Reportes: sólo factura lo que está en estado 'A'.
+        filters.append(
+            ListadoMedico.NRO_SOCIO.in_(
+                select(D.cod_med).where(D.estado == "A", D.periodo >= desde_periodo)
+            )
+        )
 
     if tiene_malapraxis is True:
         filters.append(
@@ -353,6 +368,7 @@ async def listar_medicos_full(
         "anssal_vencido", "anssal_por_vencer",
         "cobertura_vencida", "cobertura_por_vencer",
         "por_vencer_dias", "vencimientos_desde", "vencimientos_hasta",
+        "facturan", "con_total",
     }
 
     for field, col in MEDICO_COLUMNS.items():
@@ -455,6 +471,10 @@ async def listar_medicos_full(
 
     if filters:
         stmt = stmt.where(*filters)
+
+    if con_total:
+        conteo = select(func.count()).select_from(ListadoMedico).where(*filters)
+        response.headers["X-Total-Count"] = str((await db.execute(conteo)).scalar_one())
 
     stmt = stmt.order_by(*order_criteria).offset(skip).limit(limit if limit is not None else 50)
 

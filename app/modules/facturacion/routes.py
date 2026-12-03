@@ -433,11 +433,14 @@ async def registro_actividad(
     cod_obra: Optional[str] = Query(None),
     periodo: Optional[str] = Query(None, description="YYYYMM"),
     limit: int = Query(20, ge=1, le=100),
+    dia: Optional[datetime.date] = Query(None, description="Trae el día completo, sin límite"),
     db: AsyncSession = Depends(get_db),
 ):
     """Feed de actividad administrativa reciente: cierres + cargas del Colegio,
     intercalados por fecha descendente."""
-    return await service.actividad_reciente(db, cod_obra=cod_obra, periodo=periodo, limit=limit)
+    return await service.actividad_reciente(
+        db, cod_obra=cod_obra, periodo=periodo, limit=limit, dia=dia,
+    )
 
 
 # ── Grupo C — Prestaciones ───────────────────────────────────────────────────

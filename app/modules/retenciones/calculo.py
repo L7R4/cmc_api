@@ -13,10 +13,10 @@ parte del impuesto y la deposita en ARCA a su nombre. Es la misma cuenta del sis
   `retencion_ganancias_escala` con fecha de vigencia.
 - Si la retención del mes no llega al mínimo de la escala ($50 para personas y clínicas), no se
   retiene nada. Si da negativa (en el mes ya se retuvo de más), tampoco: no se devuelve.
-- El contribuyente es el CUIT, no el socio: los socios que comparten un CUIT válido acumulan su base
-  del mes en una sola escala (un solo mínimo no imponible) y la retención que toca en el pago se
-  reparte entre ellos en proporción a lo que cada uno cobra (`repartir_en_centavos`). Un socio sin
-  CUIT válido se calcula solo.
+- Cada socio se calcula por separado, como en el sistema anterior, aunque comparta el CUIT con
+  otros. La cuenta por CUIT (los socios de un mismo CUIT válido acumulan su base en una sola escala
+  y la retención se reparte con `repartir_en_centavos`) sigue disponible con
+  `service.ACUMULAR_POR_CUIT`, hoy apagada.
 """
 import re
 from dataclasses import dataclass

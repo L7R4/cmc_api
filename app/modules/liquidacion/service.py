@@ -88,23 +88,45 @@ def repartir_honorarios_gastos(
     honorarios = to_dec(getattr(df, col_hon)) * multiplicador if col_hon else Decimal("0")
     gastos = to_dec(getattr(df, col_gas)) * multiplicador if col_gas else Decimal("0")
     # Manda lo PAGADO (`importe_total`). Hay filas en que se paga menos que el valor de la unidad por
-    # cantidad × sesión: una segunda práctica quirúrgica que se paga al 75 % (`porc` = 75) o una sesión
-    # de más que no se reconoce. En esas filas honorarios + gastos superan al importe; si se dejaban así,
-    # las contribuciones que se calculan sobre honorarios (la 100) tomaban una base mayor que lo cobrado
-    # (el sistema anterior las calcula sobre lo pagado) y el desglose no sumaba el bruto. Se escalan los
-    # dos en la misma proporción, de modo que honorarios + gastos == importe_total.
+    # cantidad × sesión: un total cargado a mano (`manual` = 'M', p. ej. OSSIMRA-Boreal 06/2026), una
+    # segunda práctica al 75 % o una sesión de más que no se reconoce. Si se dejaban así, las
+    # contribuciones sobre honorarios (la 100) tomaban una base mayor que lo cobrado y el desglose no
+    # sumaba el bruto. Se reparte como el sistema anterior (ver `_reparto_de_lo_pagado`).
     pagado = to_dec(getattr(df, "importe_total", None))
-    bruto = honorarios + gastos
-    if pagado > 0 and bruto - pagado > Decimal("0.02"):
-        factor = pagado / bruto
-        honorarios = (honorarios * factor).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        gastos = (gastos * factor).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        resto = pagado - honorarios - gastos            # centavos del redondeo: a la parte más grande
-        if honorarios >= gastos:
-            honorarios += resto
-        else:
-            gastos += resto
+    if pagado > 0 and honorarios + gastos - pagado > Decimal("0.02"):
+        honorarios, gastos = _reparto_de_lo_pagado(honorarios, gastos, pagado, multiplicador)
     return honorarios, gastos
+
+
+def _reparto_de_lo_pagado(
+    honorarios: Decimal, gastos: Decimal, pagado: Decimal, unidades: Decimal
+) -> tuple[Decimal, Decimal]:
+    """(honorarios, gastos) de una fila que se cobró por menos que honorarios + gastos (ya × unidades).
+
+    Regla del sistema anterior (convención con que se cargan las facturas en `liquidacion_detalles`:
+    fact_gastos = gastos × sesión × cantidad, fact_honorarios = total − fact_gastos):
+
+    - Si lo pagado es justo el valor de menos unidades (cantidad 2 que se cobra como 1), se liquidan
+      esas unidades: honorarios y gastos de cada una, sin tocar.
+    - Si no, los gastos quedan enteros y lo que falta sale de los honorarios, aunque den negativos
+      (honorarios 4.912,50 + gastos 4.000 cobrado 2.612,50 → −1.387,50 / 4.000).
+
+    Una fila sin gastos queda toda en honorarios y una sin honorarios, toda en gastos.
+    """
+    dos = Decimal("0.01")
+    if gastos == 0:
+        return pagado, Decimal("0.00")
+    if honorarios == 0:
+        return Decimal("0.00"), pagado
+    if unidades > 1:
+        por_unidad_h, por_unidad_g = honorarios / unidades, gastos / unidades
+        cobradas = (pagado / (por_unidad_h + por_unidad_g)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        if 1 <= cobradas < unidades:
+            h = (por_unidad_h * cobradas).quantize(dos, rounding=ROUND_HALF_UP)
+            g = (por_unidad_g * cobradas).quantize(dos, rounding=ROUND_HALF_UP)
+            if abs(h + g - pagado) <= Decimal("0.02"):
+                return pagado - g, g
+    return pagado - gastos, gastos
 
 
 def condicion_ajustes_de_liquidacion(liq: Liquidacion) -> list:

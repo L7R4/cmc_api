@@ -11,10 +11,10 @@ asignado al concepto 300 que participa del pago:
   cierre cobra con prioridad, como las contribuciones. Si da cero no hay deducción: así la
   vista previa no se llena de renglones en $0.
 
-El contribuyente es el CUIT: los socios asignados que comparten un CUIT válido acumulan su base del mes
-en una sola escala y la retención del pago se reparte entre ellos según lo que cobra cada uno (ver
-`calculo.py`). En su fila, `base_mes`, `retencion_mes` y `retenido_otros_pagos` son los del CUIT completo;
-`base_pago` y `retencion_pago`, los del socio. Para volver al cálculo por socio, `ACUMULAR_POR_CUIT = False`.
+Cada socio se calcula por separado, aunque comparta el CUIT con otros (como el sistema anterior). Con
+`ACUMULAR_POR_CUIT = True` los socios que comparten un CUIT válido acumulan su base del mes en una sola
+escala y la retención del pago se reparte entre ellos (ver `calculo.py`); en ese caso, en su fila,
+`base_mes`, `retencion_mes` y `retenido_otros_pagos` son los del CUIT completo.
 
 Si el operador quitó la deducción (cancelada/eliminada), no vuelve y la fila registra que en
 este pago no se retuvo nada: el próximo pago del mes retiene lo que falte.
@@ -55,9 +55,9 @@ from app.modules.retenciones.calculo import (
 
 ESTADOS_PAGO_CERRADO = ("C", "P")
 
-# Acumular por CUIT (el contribuyente) en vez de por socio. El sistema anterior lo hacía por socio; pasar a CUIT
-# se hizo a pedido, a la espera de que el contador lo confirme. Con False vuelve a ser por socio.
-ACUMULAR_POR_CUIT = True
+# Acumular por CUIT (el contribuyente) en vez de por socio. Se probó por CUIT (H-012) y el 02/12/2026 se decidió
+# volver a calcular cada socio por separado, como el sistema anterior. Con True vuelve a juntar por CUIT.
+ACUMULAR_POR_CUIT = False
 
 
 async def concepto_ganancias(db: AsyncSession) -> Optional[Conceptos]:
@@ -169,7 +169,7 @@ async def recalcular_retencion_ganancias(db: AsyncSession, pago: Pago) -> dict:
     con_retencion = 0
     total = CERO
 
-    # La cuenta se hace por contribuyente: los socios con el mismo CUIT válido forman un grupo; el resto, uno cada uno.
+    # Un grupo por socio; con ACUMULAR_POR_CUIT, los socios con el mismo CUIT válido forman un solo grupo.
     grupos: dict[object, list[int]] = defaultdict(list)
     for medico_id in sorted(alcanzados):
         cuit, _ = sujetos.get(medico_id, (None, False))

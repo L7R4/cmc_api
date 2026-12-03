@@ -47,6 +47,7 @@ from app.modules.pagos.service import (
     _precargar_ctx,
     refrescar_detalle_medico,
     vista_previa_pago,
+    conteos_del_pago,
 )
 from app.modules.retenciones.service import socios_ganancias_sin_cuit
 from app.services.deducciones_update import (
@@ -112,6 +113,11 @@ def _enrich_pago(pago: Pago, totales: dict) -> PagoRead:
     )
 
 
+async def _pago_con_conteos(db: AsyncSession, pago: Pago, totales: dict) -> PagoRead:
+    """Un pago solo (no el listado): además de los totales, cuántas facturas, lotes y socios tiene."""
+    return _enrich_pago(pago, totales).model_copy(update=await conteos_del_pago(db, pago.id))
+
+
 # ================================================
 # GET /pagos — Listar pagos
 # ================================================
@@ -171,7 +177,7 @@ async def crear_pago(payload: PagoCreate, db: AsyncSession = Depends(get_db)):
     await db.refresh(obj)
 
     totales = await recalcular_totales_pago(db, obj.id)
-    return _enrich_pago(obj, totales)
+    return await _pago_con_conteos(db, obj, totales)
 
 
 # ================================================
@@ -183,7 +189,7 @@ async def obtener_pago(pago_id: int, db: AsyncSession = Depends(get_db)):
     if not pago:
         raise HTTPException(404, "Pago no encontrado")
     totales = await recalcular_totales_pago(db, pago_id)
-    return _enrich_pago(pago, totales)
+    return await _pago_con_conteos(db, pago, totales)
 
 
 # ================================================
@@ -203,7 +209,7 @@ async def editar_pago(pago_id: int, payload: PagoUpdate, db: AsyncSession = Depe
     await db.commit()
     await db.refresh(pago)
     totales = await recalcular_totales_pago(db, pago_id)
-    return _enrich_pago(pago, totales)
+    return await _pago_con_conteos(db, pago, totales)
 
 
 # ================================================
@@ -364,7 +370,7 @@ async def cerrar_pago(pago_id: int, db: AsyncSession = Depends(get_db)):
     await db.commit()
     await db.refresh(pago)
     totales = await recalcular_totales_pago(db, pago_id)
-    result = _enrich_pago(pago, totales)
+    result = await _pago_con_conteos(db, pago, totales)
     return {
         **result.model_dump(),
         "cierre_info": {
@@ -439,7 +445,7 @@ async def reabrir_pago(pago_id: int, db: AsyncSession = Depends(get_db)):
     await db.commit()
     await db.refresh(pago)
     totales = await recalcular_totales_pago(db, pago_id)
-    return _enrich_pago(pago, totales)
+    return await _pago_con_conteos(db, pago, totales)
 
 
 # ================================================
@@ -482,7 +488,7 @@ async def marcar_pagado(pago_id: int, db: AsyncSession = Depends(get_db)):
     await db.commit()
     await db.refresh(pago)
     totales = await recalcular_totales_pago(db, pago_id)
-    return _enrich_pago(pago, totales)
+    return await _pago_con_conteos(db, pago, totales)
 
 
 # ================================================

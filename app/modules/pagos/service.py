@@ -196,6 +196,35 @@ async def recalcular_totales_pago(db: AsyncSession, pago_id: int) -> dict:
     }
 
 
+async def socios_del_pago(db: AsyncSession, pago_id: int) -> set[int]:
+    """Socios que intervienen en el pago: con producción, con débitos o créditos, o con adelantos."""
+    A, I = LiquidacionAdelanto, LiquidacionAdelantoItem
+    socios: set[int] = set()
+    for q in (
+        select(DetalleLiquidacion.medico_id).join(Liquidacion, Liquidacion.id == DetalleLiquidacion.liquidacion_id)
+        .where(Liquidacion.pago_id == pago_id).distinct(),
+        select(Ajuste.medico_id).join(LoteAjuste, LoteAjuste.id == Ajuste.lote_id)
+        .where(LoteAjuste.pago_id == pago_id, LoteAjuste.estado.in_(["L", "AP"])).distinct(),
+        select(I.medico_id).join(A, A.id == I.adelanto_id)
+        .where(A.pago_id == pago_id, A.estado.in_(ESTADOS_EN_PAGO)).distinct(),
+    ):
+        socios.update(m for m in (await db.execute(q)).scalars().all() if m is not None)
+    return socios
+
+
+async def conteos_del_pago(db: AsyncSession, pago_id: int) -> dict:
+    """Cuántas facturas, lotes (los que cuentan en el total) y socios tiene el pago."""
+    facturas = await db.scalar(select(func.count(Liquidacion.id)).where(Liquidacion.pago_id == pago_id))
+    lotes = await db.scalar(
+        select(func.count(LoteAjuste.id)).where(LoteAjuste.pago_id == pago_id, LoteAjuste.estado.in_(["L", "AP"]))
+    )
+    return {
+        "cantidad_facturas": int(facturas or 0),
+        "cantidad_lotes": int(lotes or 0),
+        "cantidad_socios": len(await socios_del_pago(db, pago_id)),
+    }
+
+
 async def vista_previa_pago(db: AsyncSession, pago_id: int) -> dict:
     """
     Vista previa resumida de un pago con tres secciones:
@@ -451,17 +480,7 @@ async def vista_previa_pago(db: AsyncSession, pago_id: int) -> dict:
     comp_favor = sum((c["importe"] for c in comp_items if c["importe"] > 0), Decimal("0"))
     comp_contra = sum((-c["importe"] for c in comp_items if c["importe"] < 0), Decimal("0"))
 
-    # Socios que intervienen en el pago: con producción, con débitos o créditos, o con adelantos.
-    socios: set[int] = set()
-    for q in (
-        select(DetalleLiquidacion.medico_id).join(Liquidacion, Liquidacion.id == DetalleLiquidacion.liquidacion_id)
-        .where(Liquidacion.pago_id == pago_id).distinct(),
-        select(Ajuste.medico_id).join(LoteAjuste, LoteAjuste.id == Ajuste.lote_id)
-        .where(LoteAjuste.pago_id == pago_id, LoteAjuste.estado.in_(["L", "AP"])).distinct(),
-        select(I.medico_id).join(A, A.id == I.adelanto_id)
-        .where(A.pago_id == pago_id, A.estado.in_(ESTADOS_EN_PAGO)).distinct(),
-    ):
-        socios.update(m for m in (await db.execute(q)).scalars().all() if m is not None)
+    socios = await socios_del_pago(db, pago_id)
 
     totales_pago = await recalcular_totales_pago(db, pago_id)
     return {

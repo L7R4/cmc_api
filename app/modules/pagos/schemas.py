@@ -44,6 +44,10 @@ class PagoRead(BaseModel):
     total_negativo_proximo_mes: Decimal = Decimal("0")
     # Neto de todos los médicos tal como se les paga (suma de los netos por médico): total_neto + monto negativo.
     total_a_pagar: Decimal = Decimal("0")
+    # Lo que hay adentro del pago. Se calculan al pedir un pago, no en el listado (quedan en None).
+    cantidad_facturas: Optional[int] = None
+    cantidad_lotes: Optional[int] = None
+    cantidad_socios: Optional[int] = None
 
     class Config:
         from_attributes = True

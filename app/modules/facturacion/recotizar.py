@@ -304,7 +304,12 @@ async def recotizar_fila(
     return Recotizacion(
         estado="igual" if igual else "cambia", fecha=fecha,
         honorarios=h, gastos=g, ayudante=a, coseguro=coseguro, importe_total=total,
-        tpo_funcion=service.tpo_funcion_de(h, g, a, service.ROL_PEDIATRA if es_pediatra else None),
+        tpo_funcion=service.tpo_funcion_de(
+            h, g, a,
+            service.ROL_PEDIATRA if es_pediatra
+            else service.ROL_AYUDANTE if con_a and not con_h and not con_g
+            else None,
+        ),
         snapshot=service.anotar_reparto(precio.snapshot, n_ayud) if con_a else precio.snapshot,
     )
 

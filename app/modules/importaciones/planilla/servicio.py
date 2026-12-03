@@ -375,7 +375,11 @@ def _armar_item(fila: _Fila, socios: dict[int, ListadoMedico]) -> None:
             ayudante=a,
             porcentaje=fila.porcentaje,
             coseguro=fila.coseguro,
-            rol=fact.ROL_PEDIATRA if fila.rol == "PEDIATRA" else None,
+            rol=(
+                fact.ROL_PEDIATRA if fila.rol == "PEDIATRA"
+                else fact.ROL_AYUDANTE if fila.rol == "AYUDANTE"
+                else None
+            ),
         )
     except ValidationError as e:
         fila.error = "; ".join(err["msg"] for err in e.errors())

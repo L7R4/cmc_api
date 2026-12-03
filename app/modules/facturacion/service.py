@@ -90,6 +90,11 @@ ROL_PEDIATRA = "pediatra"
 TPO_FUNCION_PEDIATRA = "P"
 TIPO_PRESTADOR_PEDIATRA = "Pediatra"
 MAX_PEDIATRAS = 1
+# Ayudante del equipo. Por montos se lo reconoce si cobra la columna `ayudante`, pero un
+# código sin precio (o con la ayudantía en $0) deja la fila toda en 0 y por montos no se
+# distingue del cirujano: el rol explícito (o la marca `sin_valorizar="A"`) lo dice.
+ROL_AYUDANTE = "ayudante"
+TPO_FUNCION_AYUDANTE = "A"
 
 # O.S. que además de la fecha de práctica llevan «Fecha de prescripción», obligatoria
 # (OSSEG 426 y OSSEG Complementaria 271, decisión usuario 2026-11-29). En el resto no se
@@ -1609,9 +1614,24 @@ def reparto_ayudante(total, n: int) -> list[Decimal]:
 def es_fila_ayudante(row: DetalleFacturacionCMC) -> bool:
     """La fila factura el concepto ayudante (no es pediatra). Una cargada sin precio
     tiene los montos en 0 y lo dice `sin_valorizar` (ver `es_solo_ayudante`)."""
-    if (row.tpo_funcion or "").upper() == TPO_FUNCION_PEDIATRA:
+    tpo = (row.tpo_funcion or "").upper()
+    if tpo == TPO_FUNCION_PEDIATRA:
         return False
-    return _dec(row.ayudante) > 0 or (bool(row.sin_valorizar) and set(row.sin_valorizar) == {"A"})
+    if _dec(row.ayudante) > 0 or (bool(row.sin_valorizar) and set(row.sin_valorizar) == {"A"}):
+        return True
+    # Ayudante cuya ayudantía vale $0 en esa obra social: sólo lo dice `tpo_funcion`.
+    return tpo == TPO_FUNCION_AYUDANTE and _dec(row.honorarios) <= 0 and _dec(row.gastos) <= 0
+
+
+def es_item_ayudante(item) -> bool:
+    """El ítem del alta es un ayudante del equipo: lo dice su rol, o (payloads sin rol)
+    el concepto ayudante marcado en > 0 o como concepto sin precio."""
+    rol = getattr(item, "rol", None)
+    if rol == ROL_PEDIATRA:
+        return False
+    if rol == ROL_AYUDANTE:
+        return True
+    return (item.ayudante or 0) > 0 or getattr(item, "concepto_sin_precio", None) == "A"
 
 
 async def ayudantes_del_equipo(
@@ -1734,25 +1754,38 @@ def tpo_funcion_derivado(h: Decimal, g: Decimal, a: Decimal) -> str:
     return "H"
 
 
-def tpo_funcion_de(h: Decimal, g: Decimal, a: Decimal, rol: Optional[str] = None) -> str:
+def tpo_funcion_de(
+    h: Decimal, g: Decimal, a: Decimal, rol: Optional[str] = None,
+    sin_valorizar: Optional[str] = None,
+) -> str:
     """`tpo_funcion` con el ROL explícito ganando sobre la derivación por montos. El
     pediatra cobra honorarios de su PROPIO código — por montos derivaría 'H', igual que
     el cirujano — así que sin esta rama perdería el rol al guardarse y, peor, al
     editarse (ver `editar_prestacion`, que si no fuera por esto re-derivaría 'H' en
-    cualquier PATCH)."""
+    cualquier PATCH). Lo mismo el ayudante con la fila en $0 (código sin precio o con
+    la ayudantía en 0): por montos caería en 'H'. Si la fila cobra honorarios o gastos,
+    manda la derivación por montos."""
     if rol == ROL_PEDIATRA:
         return TPO_FUNCION_PEDIATRA
+    solo_ayudante = rol == ROL_AYUDANTE or (bool(sin_valorizar) and set(sin_valorizar) == {"A"})
+    if solo_ayudante and h <= 0 and g <= 0:
+        return TPO_FUNCION_AYUDANTE
     return tpo_funcion_derivado(h, g, a)
 
 
 def _derivar_tipo_prestador(
     h: Decimal, g: Decimal, a: Decimal, tpo_funcion: Optional[str] = None,
+    sin_valorizar: Optional[str] = None,
 ) -> Optional[str]:
     """Badge "Tipo de prestador" de una fila. El pediatra se identifica por
     `tpo_funcion == 'P'` (no hay forma de distinguirlo de un cirujano por montos: ambos
     cobran honorarios). Para el resto, misma derivación de siempre según qué monto está
-    en >0 (ayudante gana sobre honorarios/gastos)."""
-    if (tpo_funcion or "").upper() == TPO_FUNCION_PEDIATRA:
+    en >0 (ayudante gana sobre honorarios/gastos). Con todo en $0 (sin precio, o un
+    concepto que vale 0 en esa obra social) se mira la marca `sin_valorizar` y, si no
+    hay, el `tpo_funcion` 'A' del ayudante: sin esto el ayudante quedaba sin rol y el
+    listado no lo podía juntar con su cirujano."""
+    tpo = (tpo_funcion or "").upper()
+    if tpo == TPO_FUNCION_PEDIATRA:
         return TIPO_PRESTADOR_PEDIATRA
     if a > 0:
         return "Ayudante"
@@ -1760,6 +1793,15 @@ def _derivar_tipo_prestador(
         return "Medico"
     if g > 0:
         return "Gastos"
+    if sin_valorizar:
+        if set(sin_valorizar) == {"A"}:
+            return "Ayudante"
+        if "H" in sin_valorizar:
+            return "Medico"
+        if "G" in sin_valorizar:
+            return "Gastos"
+    if tpo == TPO_FUNCION_AYUDANTE:
+        return "Ayudante"
     return None
 
 
@@ -1802,6 +1844,10 @@ async def _montos_de_item(
     gi = item.gastos or Decimal("0")
     ai = item.ayudante or Decimal("0")
     coseguro_item = item.coseguro
+    if tipo_calculo == "A" and getattr(item, "rol", None) == ROL_AYUDANTE and hi <= 0 and gi <= 0 and ai <= 0:
+        # Ayudante con la ayudantía del código en $0 (el front manda el monto que vio):
+        # igual cotiza el concepto ayudante, el valor lo da el lookup.
+        ai = Decimal("1")
     if tipo_calculo == "A":
         via = item.via or service_vias.VIA_TRADICIONAL
         precio = await resolver_precio(db, cod_obra, medico, cod_nomenclador, fecha, via=via)
@@ -1838,7 +1884,7 @@ def conceptos_sin_precio(item) -> str:
         return explicito
     if getattr(item, "rol", None) == ROL_PEDIATRA:
         return "H"
-    if item.ayudante and item.ayudante > 0:
+    if getattr(item, "rol", None) == ROL_AYUDANTE or (item.ayudante and item.ayudante > 0):
         return "A"
     marcados = ("H" if item.honorarios and item.honorarios > 0 else "") +                ("G" if item.gastos and item.gastos > 0 else "")
     return marcados or "HG"
@@ -2066,14 +2112,14 @@ async def preparar_equipo(
 
     total_acum = Decimal("0")
     filas: list[DetalleFacturacionCMC] = []
-    cabeza_idx: Optional[int] = None  # fila del médico (honorarios > 0) = cabeza del equipo
+    cabeza_idx: Optional[int] = None  # fila del cirujano = cabeza del equipo (ver el final)
 
     # Reparto de la ayudantía: el valor del código es el total de la práctica y lo
     # comparten todos los ayudantes del equipo. En el alta, los del payload; al sumar uno a
     # un equipo ya guardado (`grupo_equipo_id`), también los que ya estaban.
     nuevos_por_grupo: dict[Optional[int], int] = {}
     for it in items:
-        if (it.ayudante or 0) > 0 and it.rol != ROL_PEDIATRA:
+        if es_item_ayudante(it):
             nuevos_por_grupo[it.grupo_equipo_id] = nuevos_por_grupo.get(it.grupo_equipo_id, 0) + 1
     ya_por_grupo = {
         g: len(await ayudantes_del_equipo(db, g)) for g in nuevos_por_grupo if g is not None
@@ -2082,6 +2128,7 @@ async def preparar_equipo(
 
     for i, item in enumerate(items):
         es_pediatra = item.rol == ROL_PEDIATRA
+        es_ayudante = es_item_ayudante(item)
         # Traduce la selección del front a columnas: el médico siempre termina en
         # `cod_med` (cobra y cotiza) y la clínica, si la hubo, en `cod_clinica`.
         prestador = await resolver_prestador(
@@ -2093,7 +2140,7 @@ async def preparar_equipo(
         # Un ayudante del equipo cotiza con el médico de cabecera: la especialidad que
         # exige el código es la del que hace la práctica. Si se suma a un equipo ya
         # guardado, la cabecera es la de ese equipo; en el alta, el ítem 0 (el cirujano).
-        if (item.ayudante or 0) > 0 and not es_pediatra:
+        if es_ayudante:
             if item.grupo_equipo_id is not None:
                 medico_precio = await medico_de_la_cabeza(db, item.grupo_equipo_id) or medico_precio
             elif i > 0:
@@ -2110,7 +2157,7 @@ async def preparar_equipo(
         # El precio sale de la especialidad del médico ejecutor (= el propio médico si el
         # payee no es una clínica).
         reparto = (1, 0)
-        if (item.ayudante or 0) > 0 and not es_pediatra:
+        if es_ayudante:
             grupo = item.grupo_equipo_id
             ya = ya_por_grupo.get(grupo, 0)
             lugar = ya + cargados_por_grupo.get(grupo, 0)
@@ -2130,14 +2177,14 @@ async def preparar_equipo(
             cabeza_guardada = await db.get(DetalleFacturacionCMC, item.grupo_equipo_id)
             if cabeza_guardada is not None and cabeza_guardada.tipo:
                 tipo = cabeza_guardada.tipo
-        elif es_solo_ayudante(h, g, a, sin_valorizar):
+        elif es_solo_ayudante(h, g, a, sin_valorizar) or (es_ayudante and h <= 0 and g <= 0):
             # Una fila que factura sólo el concepto ayudante, sin equipo, es Honorarios
             # individuales (no importa la categoría del código ni si hay clínica de por medio).
             tipo = CATEGORIA_HONORARIOS_INDIVIDUALES
         # El coseguro es del acto, no de cada prestador: sólo la fila del cirujano lo
         # lleva. El pediatra cotiza su propio código, que puede traer coseguro propio:
         # se descarta igual que en la fila de ayudante. No se escala por `porcentaje`.
-        if (item.ayudante and item.ayudante > 0) or es_pediatra:
+        if es_ayudante or es_pediatra:
             coseguro = Decimal("0")
         if coseguro > h + g + a:
             raise HTTPException(422, "El coseguro no puede superar el valor de la prestación")
@@ -2166,7 +2213,9 @@ async def preparar_equipo(
             grupo_equipo_id=item.grupo_equipo_id,
             # tpo_funcion derivado SOLO para coexistencia (liquidación/lotes lo leen) —
             # salvo 'P' explícito del pediatra, que por montos sería indistinguible de 'H'.
-            tpo_funcion=tpo_funcion_de(h, g, a, item.rol),
+            tpo_funcion=tpo_funcion_de(
+                h, g, a, ROL_AYUDANTE if es_ayudante else item.rol, sin_valorizar,
+            ),
             sesion=item.sesion,
             cantidad=item.cantidad,
             honorarios=h,
@@ -2202,6 +2251,20 @@ async def preparar_equipo(
         # barrera, a prueba de que el payload llegue reordenado.
         if cabeza_idx is None and h > 0 and not es_pediatra:
             cabeza_idx = len(filas) - 1
+
+    # Sin ninguna fila con honorarios (código sin precio para esa obra social, o con los
+    # honorarios en $0) la regla de arriba no encuentra cabeza y el equipo quedaba sin
+    # enlazar: el ayudante aparecía suelto en el listado. La cabeza es entonces el
+    # cirujano por su rol: el primer ítem que no es ayudante ni pediatra ni se suma a un
+    # equipo ya guardado.
+    if cabeza_idx is None and len(items) > 1:
+        cabeza_idx = next(
+            (
+                n for n, it in enumerate(items)
+                if it.rol != ROL_PEDIATRA and not es_item_ayudante(it) and it.grupo_equipo_id is None
+            ),
+            None,
+        )
 
     return EquipoPreparado(filas=filas, cabeza_idx=cabeza_idx, importe_total=total_acum)
 
@@ -2575,7 +2638,7 @@ async def obtener_factura_detalle(db: AsyncSession, factura_id: int) -> dict:
             "gastos": r.gastos,
             "ayudante": r.ayudante,
             "coseguro": r.coseguro,
-            "tipo_prestador": _derivar_tipo_prestador(h, ga, a, r.tpo_funcion),
+            "tipo_prestador": _derivar_tipo_prestador(h, ga, a, r.tpo_funcion, r.sin_valorizar),
             "subtotal": r.importe_total,
             "tipo": _tipo_de(r),
             "revisado": r.revisado,
@@ -2767,7 +2830,8 @@ async def prestaciones_recientes(
 # ── Detalle de una prestación (precarga de formulario de edición) ────────────
 def _tipo_prestador_de(row: DetalleFacturacionCMC) -> Optional[str]:
     return _derivar_tipo_prestador(
-        _dec(row.honorarios), _dec(row.gastos), _dec(row.ayudante), row.tpo_funcion
+        _dec(row.honorarios), _dec(row.gastos), _dec(row.ayudante), row.tpo_funcion,
+        row.sin_valorizar,
     )
 
 
@@ -3264,8 +3328,12 @@ async def editar_prestacion(
         # (`data["rol"]`), y si no, de lo que ya tiene la fila guardada — sin esto,
         # cualquier PATCH que recotizara (ver `pricing_keys` más abajo) degradaba la fila
         # de 'P' a 'H' en silencio y perdía el rol para siempre.
+        # Lo mismo el ayudante cuya fila quedó en $0: lo dicen `tpo_funcion` 'A' o la marca
+        # `sin_valorizar` (ver `es_fila_ayudante`).
         rol_efectivo = data.get("rol") or (
-            ROL_PEDIATRA if (row.tpo_funcion or "").upper() == TPO_FUNCION_PEDIATRA else None
+            ROL_PEDIATRA if (row.tpo_funcion or "").upper() == TPO_FUNCION_PEDIATRA
+            else ROL_AYUDANTE if es_fila_ayudante(row)
+            else None
         )
         es_pediatra = rol_efectivo == ROL_PEDIATRA
         if es_pediatra and data.get("grupo_equipo_id") == prestacion_id:
@@ -3372,6 +3440,9 @@ async def editar_prestacion(
             if tipo_calculo == "A" and row.sin_valorizar and not ("honorarios" in data or "gastos" in data or "ayudante" in data):
                 # Cargada sin precio: los montos están en 0, los conceptos los dice la marca.
                 hi, gi, ai = (Decimal("1") if c in row.sin_valorizar else Decimal("0") for c in "HGA")
+            if rol_efectivo == ROL_AYUDANTE and hi <= 0 and gi <= 0 and ai <= 0:
+                # Ayudante con la ayudantía en $0: sigue cotizando el concepto ayudante.
+                ai = Decimal("1")
             if tipo_calculo == "A":
                 via = row.via or service_vias.VIA_TRADICIONAL
                 if ai > 0 and not es_pediatra:
@@ -3413,7 +3484,7 @@ async def editar_prestacion(
                 row.sin_valorizar = None
             h, g, a = _aplicar_porcentaje(hb, gb, ab, row.porc or 100)
             row.honorarios, row.gastos, row.ayudante = h, g, a
-            row.tpo_funcion = tpo_funcion_de(h, g, a, rol_efectivo)
+            row.tpo_funcion = tpo_funcion_de(h, g, a, rol_efectivo, row.sin_valorizar)
 
         # Invariante del rol: la fila del pediatra nunca lleva coseguro (el acto es uno
         # solo y lo cobra el cirujano) — independiente de qué disparó este PATCH.

@@ -131,6 +131,8 @@ class MiReciboItem(BaseModel):
     total_neto: Decimal
     estado: str
     emision_timestamp: Optional[datetime.datetime] = None
+    # Cierre del pago: la «fecha de pago» que muestra el recibo.
+    cierre_timestamp: Optional[datetime.datetime] = None
 
 
 class MiReciboDetalle(MiReciboItem):

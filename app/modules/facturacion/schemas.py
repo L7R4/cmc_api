@@ -207,12 +207,13 @@ class PrestacionItem(BaseModel):
     grupo_equipo_id: Optional[int] = None
 
     # Rol del integrante dentro del equipo. None = comportamiento histórico (el rol se
-    # infiere del concepto en >0: honorarios→médico, ayudante→ayudante). "pediatra" es
-    # el único valor que hoy cambia algo: fuerza tpo_funcion='P', coseguro 0 y lo saca
-    # de la elección de cabeza (el cirujano manda, aunque el pediatra también cobre
-    # honorarios — pero de su PROPIO código, distinto al del cirujano). Ver
-    # `service.CODIGOS_CON_PEDIATRA` y `service._insertar_prestaciones`.
-    rol: Optional[Literal["pediatra"]] = None
+    # infiere del concepto en >0: honorarios→médico, ayudante→ayudante). "pediatra"
+    # fuerza tpo_funcion='P', coseguro 0 y lo saca de la elección de cabeza (el cirujano
+    # manda, aunque el pediatra también cobre honorarios — pero de su PROPIO código,
+    # distinto al del cirujano). Ver `service.CODIGOS_CON_PEDIATRA`. "ayudante" lo marca
+    # como ayudante aunque la fila quede en $0 (código sin precio o ayudantía en 0):
+    # tpo_funcion='A', coseguro 0, cotiza con el cirujano y nunca queda de cabeza.
+    rol: Optional[Literal["pediatra", "ayudante"]] = None
 
 
 class PrestacionesCreate(BaseModel):
@@ -285,7 +286,7 @@ class PrestacionUpdate(BaseModel):
     grupo_equipo_id: Optional[int] = None
     # Mismo campo que en PrestacionItem — None = no lo toca (se preserva el rol actual
     # de la fila). Ver la nota ahí y `service.editar_prestacion`.
-    rol: Optional[Literal["pediatra"]] = None
+    rol: Optional[Literal["pediatra", "ayudante"]] = None
 
 
 class PrestacionesRevisadoUpdate(BaseModel):

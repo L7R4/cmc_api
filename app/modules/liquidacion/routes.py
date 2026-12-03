@@ -334,6 +334,7 @@ def _item_recibo_propio(recibo: Recibo, pago: Pago) -> dict:
         "total_neto": recibo.total_neto,
         "estado": recibo.estado,
         "emision_timestamp": recibo.emision_timestamp,
+        "cierre_timestamp": pago.cierre_timestamp,
     }
 
 

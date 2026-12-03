@@ -40,7 +40,7 @@ _COLUMNAS = (
     M.importe_total, M.coseguro, M.porc, M.dni_p, M.nom_ape_p,
     M.cod_clinica, M.fecha_practica, M.autorizacion, M.tipo, M.diag,
     M.grupo_equipo_id, M.id_especialidad, M.revisado, M.estado,
-    M.validacion_estado, M.tpo_funcion, M.created,
+    M.validacion_estado, M.tpo_funcion, M.sin_valorizar, M.created,
 )
 
 
@@ -178,14 +178,20 @@ async def _equipos_inferidos(db: AsyncSession, factura: FacturacionCMC) -> dict[
     ]
     hay_sueltos = (await db.execute(
         select(M.id_detalle_prestaciones)
-        .where(*base, M.grupo_equipo_id.is_(None), or_(M.ayudante > 0, M.tpo_funcion == service.TPO_FUNCION_PEDIATRA))
+        # Integrante suelto: cobra ayudante, es pediatra, o es un ayudante con la fila en $0
+        # (sin precio → marca `sin_valorizar` 'A'; ayudantía en 0 → `tpo_funcion` 'A').
+        .where(*base, M.grupo_equipo_id.is_(None), or_(
+            M.ayudante > 0, M.tpo_funcion == service.TPO_FUNCION_PEDIATRA,
+            M.tpo_funcion == service.TPO_FUNCION_AYUDANTE, M.sin_valorizar == "A",
+        ))
         .limit(1)
     )).first()
     if hay_sueltos is None:
         return {}
     filas = (await db.execute(select(
         M.id_detalle_prestaciones, M.cod_med, M.cod_clinica, M.cod_nom, M.honorarios, M.gastos,
-        M.ayudante, M.tpo_funcion, M.dni_p, M.nom_ape_p, M.fecha_practica, M.grupo_equipo_id,
+        M.ayudante, M.tpo_funcion, M.sin_valorizar, M.dni_p, M.nom_ape_p, M.fecha_practica,
+        M.grupo_equipo_id,
     ).where(*base))).all()
     return inferir_equipos([
         CandidatoEquipo(
@@ -194,6 +200,7 @@ async def _equipos_inferidos(db: AsyncSession, factura: FacturacionCMC) -> dict[
             codigo=str(r.cod_nom) if r.cod_nom is not None else None,
             tipo_prestador=service._derivar_tipo_prestador(
                 service._dec(r.honorarios), service._dec(r.gastos), service._dec(r.ayudante), r.tpo_funcion,
+                r.sin_valorizar,
             ),
             paciente=clave_paciente(r.dni_p, r.nom_ape_p), fecha_practica=r.fecha_practica,
             grupo_equipo_id=r.grupo_equipo_id,
@@ -390,7 +397,7 @@ async def _materializar_filas(
             coseguro=service._dec(r.coseguro),
             subtotal=service._dec(r.importe_total),
             tipo=tipo,
-            tipo_prestador=service._derivar_tipo_prestador(h, g, a, r.tpo_funcion),
+            tipo_prestador=service._derivar_tipo_prestador(h, g, a, r.tpo_funcion, r.sin_valorizar),
             diagnostico=r.diag,
             via=r.via,
             especialidad_nombre=especialidades.get(r.id_especialidad),

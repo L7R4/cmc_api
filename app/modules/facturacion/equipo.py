@@ -5,6 +5,11 @@ Pero hay ayudantes y pediatras cargados sueltos, sin grupo: de todas formas van 
 médico de cabecera, así que se lo busca entre las prestaciones de la misma factura. Es la
 misma regla que aplica el listado del front (`FacturaDetalle/equipo.ts`) — si se cambia una,
 se cambia la otra. No se graba nada: el vínculo se calcula al armar la vista o el exportable.
+
+El rol de cada fila es `tipo_prestador` (ver `service._derivar_tipo_prestador`): un ayudante
+con la fila en $0 (código sin precio para esa obra social, o con la ayudantía en 0) también
+es "Ayudante" — por la marca `sin_valorizar` o por `tpo_funcion` 'A' —, así que se lo junta
+con su cirujano igual que al que cobra.
 """
 from dataclasses import dataclass
 from typing import Optional

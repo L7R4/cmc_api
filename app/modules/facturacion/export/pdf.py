@@ -9,8 +9,8 @@ Sin la grilla las filas son más bajas (menos hojas) y el documento se genera m�
 de filas.
 
 Estructura (la que se eligió entre las propuestas de formato):
-- Encabezado de 3 líneas en la primera hoja (el período y la obra social van al costado del
-  nombre del Colegio y de la dirección) y una sola línea en las siguientes.
+- Encabezado de 3 líneas en todas las hojas (el período y la obra social van al costado del
+  nombre del Colegio y de la dirección).
 - Sin fila de título por socio ni subtítulos «CONSULTAS» / «PRACTICAS»: cada fila ya lleva el
   socio y la columna TIPO. Cada socio cierra con un renglón de totales por tipo.
 - Honorarios individuales: subtítulo centrado y, debajo, «<clínica> - Paciente: <nombre>».
@@ -122,10 +122,9 @@ def _par(pdf: FPDF, izq: str, der: str, alto: float, size: float, negrita_izq: b
         pdf.ln(alto)
 
 
-def _escribir_encabezado(pdf: FPDF, enc: EncabezadoExport, completo: bool) -> None:
-    """Primera hoja: 3 líneas (Colegio + período, domicilio + obra social, facturas). Siguientes:
-    una sola línea. Sin los textos del costado derecho (encabezados armados a mano), cae al
-    formato de 5 líneas."""
+def _escribir_encabezado(pdf: FPDF, enc: EncabezadoExport) -> None:
+    """En todas las hojas, 3 líneas: Colegio + período, domicilio + obra social, facturas. Sin los
+    textos del costado derecho (encabezados armados a mano), cae al formato de 5 líneas."""
     lineas = enc.lineas
     pdf.set_xy(pdf.l_margin, pdf.t_margin)
     if not (enc.periodo or enc.obra_social):
@@ -136,13 +135,9 @@ def _escribir_encabezado(pdf: FPDF, enc: EncabezadoExport, completo: bool) -> No
             pdf.set_x(pdf.l_margin)
             pdf.cell(0, 4, linea, align="L", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         return
-    if completo:
-        _par(pdf, lineas[0], enc.periodo, 4.5, 10, True, True)
-        _par(pdf, lineas[1] if len(lineas) > 1 else "", enc.obra_social, 4, 7.5, False, True)
-        _par(pdf, lineas[2] if len(lineas) > 2 else "", "", 4, 7.5, False, False)
-    else:
-        der = " - ".join(t for t in (enc.obra_social, enc.periodo) if t)
-        _par(pdf, lineas[0], der, 4.5, 8, True, False)
+    _par(pdf, lineas[0], enc.periodo, 4.5, 10, True, True)
+    _par(pdf, lineas[1] if len(lineas) > 1 else "", enc.obra_social, 4, 7.5, False, True)
+    _par(pdf, lineas[2] if len(lineas) > 2 else "", "", 4, 7.5, False, False)
 
 
 class _Tabla:
@@ -180,7 +175,7 @@ class _Tabla:
     def _abrir_pagina(self, titulo_seccion: Optional[str]) -> None:
         pdf = self.pdf
         pdf.add_page()
-        _escribir_encabezado(pdf, self.encabezado, completo=pdf.page_no() == 1)
+        _escribir_encabezado(pdf, self.encabezado)
         if titulo_seccion:
             pdf.ln(0.5)
             pdf.set_x(self.x0)
@@ -262,7 +257,7 @@ class _Tabla:
 
 def _pagina_resumen_general(pdf: FPDF, armado: Armado, enc: EncabezadoExport) -> None:
     pdf.add_page()
-    _escribir_encabezado(pdf, enc, completo=True)
+    _escribir_encabezado(pdf, enc)
     pdf.ln(2)
     pdf.set_font(_FONT, "B", 12)
     pdf.set_x(pdf.l_margin)

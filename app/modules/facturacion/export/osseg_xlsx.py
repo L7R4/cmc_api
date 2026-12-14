@@ -50,7 +50,7 @@ SQL_FILAS = """
            m.MATRICULA_PROV as matricula
     from detalle_facturacion d
     left join listado_medico m on m.NRO_SOCIO = d.cod_med
-    where d.cod_obr = :os and d.periodo = :periodo and d.version = :version and d.estado <> 'X'
+    where d.cod_obr = :os and d.periodo = :periodo and d.version = :version and d.estado not in ('X', 'I')
     order by m.NOMBRE, d.cod_med,
              coalesce(d.fecha_practica, d.fecha_prescripcion) is null,
              coalesce(d.fecha_practica, d.fecha_prescripcion), d.id_detalle_prestaciones

@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.deps import get_current_user
 from app.auth.ownership import socio_objetivo
 from app.db.database import get_db
-from app.db.models import ExportPreset
+from app.db.models import ExportPreset, FacturacionCMC
 from app.modules.facturacion import documentacion as documentacion_mod
 from app.modules.facturacion.export import armado as armado_mod
 from app.modules.facturacion.export import caratula as caratula_mod
@@ -47,6 +47,7 @@ from app.modules.facturacion.export.schemas import (
     PresetOut,
     TipoPrestacion,
 )
+from app.modules.facturacion.service import FACTURA_ESTADOS_CERRADOS
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -298,13 +299,24 @@ async def export_unne_txt(
     )
 
 
+async def _factura_para_caratula(db: AsyncSession, factura_id: int) -> FacturacionCMC:
+    """La carátula es la presentación ante la obra social: sólo sale de una factura cerrada.
+    Cada complementaria es su propia cabecera, así que se mira el estado de la pedida."""
+    factura = await datos_mod.obtener_factura(db, factura_id)
+    if factura.estado not in FACTURA_ESTADOS_CERRADOS:
+        raise HTTPException(
+            409, "No se puede exportar la carátula: la factura todavía no está cerrada.",
+        )
+    return factura
+
+
 @router.get("/facturas/{id}/export/caratula.pdf")
 async def export_caratula_pdf(id: int, db: AsyncSession = Depends(get_db)):
     """Sin filtros: la carátula representa el total legal de la factura completa,
     no un subconjunto — a diferencia del detalle, no toma `ExportOpciones` de
     orden/agrupación/filtros."""
     t0 = time.perf_counter()
-    factura = await datos_mod.obtener_factura(db, id)
+    factura = await _factura_para_caratula(db, id)
     opciones = ExportOpciones()
     filas = await datos_mod.obtener_filas_export(db, factura, opciones)
     armado = armado_mod.armar(filas, opciones)
@@ -320,7 +332,7 @@ async def export_caratula_pdf(id: int, db: AsyncSession = Depends(get_db)):
 @router.get("/facturas/{id}/export/caratula.xlsx")
 async def export_caratula_xlsx(id: int, db: AsyncSession = Depends(get_db)):
     t0 = time.perf_counter()
-    factura = await datos_mod.obtener_factura(db, id)
+    factura = await _factura_para_caratula(db, id)
     opciones = ExportOpciones()
     filas = await datos_mod.obtener_filas_export(db, factura, opciones)
     armado = armado_mod.armar(filas, opciones)

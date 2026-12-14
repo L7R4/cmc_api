@@ -116,6 +116,8 @@ class PeriodosPlanillaOut(PeriodosOut):
     adelante, siempre que no esté cerrado; `minimo` es `None` si la obra social todavía
     no tiene ningún período cerrado."""
     minimo: Optional[str] = None
+    # Anteriores al mínimo que igual admiten carga (factura abierta o archivada).
+    atrasados: list[str] = []
 
 
 class LoteOut(BaseModel):

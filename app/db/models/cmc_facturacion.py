@@ -244,6 +244,32 @@ class FacturacionCMC(Base):
     creado_en: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime, nullable=True)
 
 
+class FacturacionArchivo(Base):
+    """Un archivado de una factura: quién, cuándo y por qué. Con `desarchivado_en` en NULL
+    el archivado sigue en pie. Ver `app/modules/facturacion/archivo.py`."""
+    __tablename__ = "facturacion_archivo"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    factura_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    estado_doctor_anterior: Mapped[str] = mapped_column(String(1), nullable=False)
+    motivo: Mapped[str] = mapped_column(String(255), nullable=False)
+    archivado_por: Mapped[str] = mapped_column(String(30), nullable=False)
+    archivado_en: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
+    desarchivado_por: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    desarchivado_en: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class FacturacionArchivoItem(Base):
+    """Las prestaciones que tenía la factura al archivarla, y cómo estaban."""
+    __tablename__ = "facturacion_archivo_item"
+
+    archivo_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("facturacion_archivo.id"), primary_key=True
+    )
+    detalle_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, index=True)
+    estado_anterior: Mapped[str] = mapped_column(String(1), nullable=False)
+
+
 class PeriodoMedicoActual(Base):
     """Puntero del período abierto para carga de médicos. Reemplaza la tabla legacy
     `periodos_doctor` (deprecada). Es global con override por obra social:

@@ -52,7 +52,7 @@ SQL_FILAS = """
     select d.*, m.MATRICULA_PROV as matricula, m.CATEGORIA as categoria_medico
     from detalle_facturacion d
     left join listado_medico m on m.NRO_SOCIO = d.cod_med
-    where d.cod_obr = :os and d.periodo = :periodo and d.estado <> 'X'
+    where d.cod_obr = :os and d.periodo = :periodo and d.estado not in ('X', 'I')
     order by d.id_detalle_prestaciones
 """
 

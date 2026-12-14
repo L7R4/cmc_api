@@ -11,8 +11,10 @@ from app.common.files import url_archivo
 from app.core.config import settings
 from app.db.database import get_db
 from app.db.models import DetalleFacturacionCMC, ListadoMedico, NomencladorCMC, ObrasSociales
-from app.modules.facturacion import documentacion, recotizar as recotizar_mod, revalorizar as revalorizar_mod, service
+from app.modules.facturacion import archivo, documentacion, recotizar as recotizar_mod, revalorizar as revalorizar_mod, service
+from app.modules.facturacion.estados import ARCHIVADA
 from app.modules.facturacion.schemas import (
+    AccionesFacturaOut,
     AutorizacionExistente,
     ActividadEventoOut,
     AfiliadoCreate,
@@ -39,6 +41,7 @@ from app.modules.facturacion.schemas import (
     FacturaRead,
     GuardadoResponse,
     MedicoBuscarOut,
+    MotivoIn,
     MoverPeriodoPayload,
     MoverPeriodoResponse,
     PeriodoActivoResponse,
@@ -278,7 +281,8 @@ async def periodo_activo(
 ):
     periodo = await service.get_periodo_activo(db, cod_obra)
     return PeriodoActivoResponse(
-        cod_obra=cod_obra, periodo=periodo, periodo_label=service.periodo_label(periodo)
+        cod_obra=cod_obra, periodo=periodo, periodo_label=service.periodo_label(periodo),
+        periodos_atrasados=await service.periodos_atrasados(db, cod_obra, periodo),
     )
 
 
@@ -655,6 +659,48 @@ async def abrir_complemento(
     return out
 
 
+# ── Reabrir, archivar y desarchivar ──────────────────────────────────────────
+async def _factura_out(db: AsyncSession, factura) -> FacturaRead:
+    out = FacturaRead.model_validate(factura)
+    out.documento_url = url_archivo(out.documento_url)
+    if out.periodo:
+        out.periodo_label = service.periodo_label(out.periodo)
+    return out
+
+
+@router.get("/facturas/{id}/acciones", response_model=AccionesFacturaOut)
+async def acciones_factura(id: int, db: AsyncSession = Depends(get_db)):
+    """Qué se puede hacer con la factura (reabrir, archivar o desarchivar), cuántas
+    prestaciones alcanza y, si no se puede, por qué. No escribe nada."""
+    return await archivo.acciones(db, id)
+
+
+@router.post("/facturas/{id}/reabrir", response_model=FacturaRead)
+async def reabrir_factura(id: int, payload: MotivoIn, db: AsyncSession = Depends(get_db)):
+    """Factura cerrada → abierta, para corregirla. 409 si entró a un pago, tiene
+    prestaciones pagadas, adelantos, débitos/créditos o una complementaria posterior."""
+    return await _factura_out(db, await archivo.reabrir(db, id, payload.motivo))
+
+
+@router.post("/facturas/{id}/archivar", response_model=FacturaRead)
+async def archivar_factura(
+    id: int,
+    payload: MotivoIn,
+    user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Archiva una factura abierta: cabecera y prestaciones quedan fuera de circulación."""
+    return await _factura_out(db, await archivo.archivar(db, id, payload.motivo, _usuario(user)))
+
+
+@router.post("/facturas/{id}/desarchivar", response_model=FacturaRead)
+async def desarchivar_factura(
+    id: int, user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Vuelve a abrir una archivada, mientras no se haya creado otra en su lugar."""
+    return await _factura_out(db, await archivo.desarchivar(db, id, _usuario(user)))
+
+
 # ── Períodos médico / colegio ────────────────────────────────────────────────
 @router.get("/periodo-medico", response_model=PeriodoActivoResponse)
 async def periodo_medico(cod_obra: str = Query(...), db: AsyncSession = Depends(get_db)):
@@ -767,6 +813,8 @@ async def _detalle_abierto(db: AsyncSession, prestacion_id: int, *, para_editar:
         raise HTTPException(404, "La prestación no existe o está anulada.")
     if para_editar and detalle.estado == "C":
         raise HTTPException(409, "La factura está cerrada: ya no se pueden cambiar los documentos.")
+    if para_editar and detalle.estado == ARCHIVADA:
+        raise HTTPException(409, "La factura está archivada: ya no se pueden cambiar los documentos.")
     return detalle
 
 

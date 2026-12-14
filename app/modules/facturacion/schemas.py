@@ -333,6 +333,9 @@ class PeriodoActivoResponse(BaseModel):
     # devuelto corresponde a un complemento abierto en vez de una cabecera nueva.
     version: int = 1
     es_complemento: bool = False
+    # Sólo /periodo-activo: períodos anteriores en los que igual se puede cargar (factura
+    # abierta, p. ej. reabierta, o archivada).
+    periodos_atrasados: list[str] = []
 
 
 class PrecioResponse(BaseModel):
@@ -779,6 +782,25 @@ class PrestadorFacturaGrupoOut(BaseModel):
         return str(v) if v is not None else v
 
 
+class ArchivadoOut(BaseModel):
+    """Quién, cuándo y por qué se archivó una factura."""
+    motivo: str
+    archivado_por: str
+    archivado_en: datetime.datetime
+
+
+class MotivoIn(BaseModel):
+    motivo: str = Field(..., max_length=255)
+
+
+class AccionesFacturaOut(BaseModel):
+    """Qué se puede hacer con la factura según su estado. Con `bloqueos` no vacío, no."""
+    accion: Literal["reabrir", "archivar", "desarchivar"]
+    bloqueos: list[str] = []
+    cantidad: int
+    importe_total: Decimal
+
+
 class FacturaDetalleOut(BaseModel):
     id_factura: int
     periodo: str
@@ -788,6 +810,7 @@ class FacturaDetalleOut(BaseModel):
     estado_doctor: Optional[str] = None
     version: int = 1                # 1 = original; 2+ = factura complementaria
     es_complemento: bool = False
+    archivado: Optional[ArchivadoOut] = None   # sólo si `estado` es 'I'
     # Datos de la cabecera para el encabezado del listado (ver `_datos_cabecera_factura`).
     nombre_obra_social: Optional[str] = None
     numeros_factura: list[str] = []
@@ -994,6 +1017,7 @@ class EstadoFichaOut(BaseModel):
     """Lo que dice la franja de estado de la ficha. `clase`:
 
     * `vigente` / `cerrada` / `liquidada`: estado A / C / L.
+    * `archivada`: estado I, se archivó su factura.
     * `eliminada_colegio` / `eliminada_medico`: la sacó una persona (estado X).
     * `rechazada_os`: la obra social no la autorizó al validar (estado X).
     * `eliminada`: está en X y no hay forma de saber quién ni por qué (filas
@@ -1004,7 +1028,7 @@ class EstadoFichaOut(BaseModel):
     """
     clase: Literal[
         "vigente", "cerrada", "liquidada",
-        "eliminada_colegio", "eliminada_medico", "eliminada", "rechazada_os",
+        "eliminada_colegio", "eliminada_medico", "eliminada", "rechazada_os", "archivada",
     ]
     motivo_codigo: Optional[str] = None
     motivo_texto: Optional[str] = None

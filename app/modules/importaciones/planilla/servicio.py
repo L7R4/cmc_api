@@ -49,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.common.money import quantize_money
 from app.db.models import Afiliado, DetalleFacturacionCMC, ListadoMedico, NomencladorCMC, ObrasSociales
 from app.modules.facturacion import historial, service as fact
+from app.modules.facturacion.estados import FUERA_DE_FACTURA
 from app.modules.facturacion.schemas import PrestacionItem
 from app.modules.importaciones import nucleo
 from app.modules.importaciones.planilla.columnas import CALCULOS, ROLES, TIPOS, VIAS
@@ -413,7 +414,7 @@ async def _ya_cargadas(db: AsyncSession, cod_obra: str, periodo: str) -> dict[tu
     M = DetalleFacturacionCMC
     filas = (await db.execute(
         select(M.id_detalle_prestaciones, M.cod_med, M.cod_nom, M.fecha_practica, M.autorizacion, M.dni_p, M.nom_ape_p)
-        .where(M.cod_obr == cod_obra, M.periodo == periodo, M.estado != nucleo.DETALLE_FUERA_DE_FACTURA)
+        .where(M.cod_obr == cod_obra, M.periodo == periodo, M.estado.notin_(FUERA_DE_FACTURA))
     )).all()
     out: dict[tuple, list[int]] = {}
     for id_, med, cod, fec, aut, dni, nom in filas:
@@ -794,6 +795,7 @@ async def periodos(db: AsyncSession, obra_social: int):
         opciones[sugerido] = PeriodoOpcion(periodo=sugerido, cerrado=False, sugerido=True)
     return PeriodosPlanillaOut(
         minimo=sugerido,
+        atrasados=await fact.periodos_atrasados(db, str(obra_social), sugerido),
         sugerido=sugerido,
         periodos=[
             PeriodoOpcion(periodo=p, cerrado=o.cerrado, sugerido=(p == sugerido))

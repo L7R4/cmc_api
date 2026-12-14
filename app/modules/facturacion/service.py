@@ -32,6 +32,8 @@ from app.db.models import (
     DetalleFacturacionCMC,
     Documento,
     Especialidad,
+    FacturacionArchivo,
+    FacturacionArchivoItem,
     FacturacionCMC,
     Galeno,
     ListadoMedico,
@@ -45,6 +47,7 @@ from app.db.models.medico import ESTADO_ACTIVO
 from app.modules.medicos.helpers import parse_conceps_espec
 from app.modules.nomenclador import service as service_nm
 from app.modules.facturacion import documentacion, historial
+from app.modules.facturacion.estados import ARCHIVADA, ELIMINADA, FUERA_DE_FACTURA
 from app.modules.nomenclador import alta_os, service_vias
 from app.modules.nomenclador.service import LookupError as PrecioLookupError
 
@@ -124,6 +127,7 @@ def fecha_prescripcion_de(cod_obra, fecha: Optional[datetime.date]) -> Optional[
 FACTURA_ESTADO_ABIERTA = "A"
 FACTURA_ESTADO_CERRADA = "C"
 FACTURA_ESTADOS_CERRADOS = ("C", "L", "LC")
+FACTURA_ESTADO_ARCHIVADA = ARCHIVADA
 
 # Fase MÉDICO de la cabecera (`estado_doctor`): 'A' abierta / 'C' cerrada.
 DOCTOR_ABIERTA = "A"
@@ -879,7 +883,7 @@ async def actualizar_afiliado(
     ids = list((await db.execute(
         select(M.id_detalle_prestaciones)
         .join(F, and_(F.cod_obr == M.cod_obr, F.periodo == M.periodo, F.version == M.version))
-        .where(_prestaciones_del_afiliado(af), M.estado != "X", F.estado == FACTURA_ESTADO_ABIERTA)
+        .where(_prestaciones_del_afiliado(af), M.estado.notin_(FUERA_DE_FACTURA), F.estado == FACTURA_ESTADO_ABIERTA)
     )).scalars())
 
     af.dni, af.nombre = payload.dni, payload.nombre
@@ -1032,13 +1036,36 @@ async def resolver_periodo_colegio_carga(
         raise
     if not periodo_override:
         return automatico
-    if _periodo_to_date(periodo_override) < _periodo_to_date(automatico):
+    if (
+        _periodo_to_date(periodo_override) < _periodo_to_date(automatico)
+        and periodo_override not in await periodos_atrasados(db, cod_obra, automatico)
+    ):
         raise HTTPException(
             422,
             f"El período {periodo_override} es anterior al primero disponible "
             f"({automatico}) para esta obra social. Si ya está cerrado, cargá un complemento.",
         )
     return periodo_override
+
+
+async def periodos_atrasados(db: AsyncSession, cod_obra: str, automatico: str) -> list[str]:
+    """Períodos anteriores al automático en los que el Colegio igual puede cargar: los que
+    tienen una factura abierta (p. ej. reabierta) y los que sólo tienen una archivada, para
+    hacerla de nuevo."""
+    F = FacturacionCMC
+    filas = (await db.execute(
+        select(F.periodo, F.estado, F.version)
+        .where(F.cod_obr == cod_obra, F.periodo < automatico)
+        .order_by(F.periodo, F.version)
+    )).all()
+    # Manda la última versión sin archivar de cada período; `None` = todas archivadas.
+    ultima: dict[str, Optional[str]] = {}
+    for periodo, estado, _version in filas:
+        if estado == FACTURA_ESTADO_ARCHIVADA:
+            ultima.setdefault(periodo, None)
+        else:
+            ultima[periodo] = estado
+    return [p for p, e in ultima.items() if e is None or e == FACTURA_ESTADO_ABIERTA]
 
 
 # ── Punteros de período: médico (global + override) y colegio (derivado) ─────
@@ -1643,7 +1670,7 @@ async def ayudantes_del_equipo(
         return []
     M = DetalleFacturacionCMC
     filas = (await db.execute(
-        select(M).where(M.grupo_equipo_id == grupo_equipo_id, M.estado != "X")
+        select(M).where(M.grupo_equipo_id == grupo_equipo_id, M.estado.notin_(FUERA_DE_FACTURA))
         .order_by(M.id_detalle_prestaciones)
     )).scalars().all()
     return [f for f in filas if es_fila_ayudante(f)]
@@ -1719,6 +1746,12 @@ async def rebalancear_ayudantes(
             ))
     await historial.registrar(db, eventos)
     return len(eventos)
+
+
+def _estados_fuera_para(row: DetalleFacturacionCMC) -> tuple[str, ...]:
+    """Qué estados dejar afuera al listar el equipo de `row`: una archivada muestra a los
+    suyos, que están archivados con ella."""
+    return (ELIMINADA,) if row.estado == FACTURA_ESTADO_ARCHIVADA else FUERA_DE_FACTURA
 
 
 async def _tipo_de_la_cabeza(db: AsyncSession, row: DetalleFacturacionCMC) -> Optional[str]:
@@ -2068,7 +2101,7 @@ async def preparar_equipo(
                 select(DetalleFacturacionCMC.id_detalle_prestaciones).where(
                     DetalleFacturacionCMC.grupo_equipo_id == cabeza.id_detalle_prestaciones,
                     DetalleFacturacionCMC.tpo_funcion == TPO_FUNCION_PEDIATRA,
-                    DetalleFacturacionCMC.estado != "X",
+                    DetalleFacturacionCMC.estado.notin_(FUERA_DE_FACTURA),
                 )
             )).first()
             if ya_tiene is not None:
@@ -2351,6 +2384,8 @@ async def listar_facturas(
         filtros.append(F.usuario == usuario)
     if estado is not None:
         filtros.append(F.estado == estado)
+    else:
+        filtros.append(F.estado != FACTURA_ESTADO_ARCHIVADA)
     if solo_complementos is True:
         filtros.append(F.version > 1)
     elif solo_complementos is False:
@@ -2419,14 +2454,17 @@ async def calcular_publicado(
         return {}
     stmt = (
         select(M.cod_obr, M.periodo, func.max(M.publicado))
-        .where(tuple_(M.cod_obr, M.periodo).in_(claves))
+        .where(tuple_(M.cod_obr, M.periodo).in_(claves), M.estado != FACTURA_ESTADO_ARCHIVADA)
         .group_by(M.cod_obr, M.periodo)
     )
     publicados = {
         (cod_obr, periodo): bool(pub)
         for cod_obr, periodo, pub in (await db.execute(stmt)).all()
     }
-    return {r.id_prestaciones: publicados.get((r.cod_obr, r.periodo), False) for r in rows}
+    return {
+        r.id_prestaciones: r.estado != FACTURA_ESTADO_ARCHIVADA and publicados.get((r.cod_obr, r.periodo), False)
+        for r in rows
+    }
 
 
 # ── Detalle de factura agrupado por prestador ────────────────────────────────
@@ -2481,6 +2519,7 @@ async def _datos_cabecera_factura(db: AsyncSession, factura: FacturacionCMC) -> 
         select(FacturacionCMC.id_prestaciones, FacturacionCMC.version).where(
             FacturacionCMC.cod_obr == factura.cod_obr, FacturacionCMC.periodo == factura.periodo,
             FacturacionCMC.id_prestaciones != factura.id_prestaciones,
+            FacturacionCMC.estado != FACTURA_ESTADO_ARCHIVADA,
         ).order_by(FacturacionCMC.version)
     )).all()
 
@@ -2510,15 +2549,20 @@ async def obtener_factura_detalle(db: AsyncSession, factura_id: int) -> dict:
         raise HTTPException(404, "Factura no encontrada")
 
     M = DetalleFacturacionCMC
-    stmt = (
-        select(M)
-        .where(
-            M.cod_obr == factura.cod_obr, M.periodo == factura.periodo,
-            M.version == factura.version, M.estado != "X",
-        )
-        .order_by(M.fecha_practica.asc(), M.id_detalle_prestaciones.asc())
-    )
-    rows = list((await db.execute(stmt)).scalars().all())
+    archivado = None
+    if factura.estado == FACTURA_ESTADO_ARCHIVADA:
+        # Por lo anotado al archivarla: la clave puede ser hoy la de otra factura.
+        rows = await filas_de_archivada(db, factura_id)
+        archivado = await datos_de_archivado(db, factura_id)
+    else:
+        rows = list((await db.execute(
+            select(M)
+            .where(
+                M.cod_obr == factura.cod_obr, M.periodo == factura.periodo,
+                M.version == factura.version, M.estado.notin_(FUERA_DE_FACTURA),
+            )
+            .order_by(M.fecha_practica.asc(), M.id_detalle_prestaciones.asc())
+        )).scalars().all())
 
     # Documentación digital: sólo se calcula si la obra social la tiene habilitada.
     doc_digital = await documentacion.obra_social_con_documentacion(db, factura.cod_obr)
@@ -2669,6 +2713,7 @@ async def obtener_factura_detalle(db: AsyncSession, factura_id: int) -> dict:
         "estado_doctor": factura.estado_doctor,
         "version": factura.version,
         "es_complemento": factura.version > 1,
+        "archivado": archivado,
         **cabecera,
         # Unidades facturadas, no filas: una prestación con cantidad=2 y sesion=3 cuenta 6
         # (mismo criterio que el importe: cantidad * sesion).
@@ -2724,7 +2769,10 @@ async def listar_prestaciones(
     # La recepción muestra sólo lo vigente: ni las eliminadas ni las que rechazó la O.S.
     # (las dos en X). Publicar un período marca todas sus filas, en cualquier estado.
     if publicado:
-        filtros.append(M.estado != "X")
+        filtros.append(M.estado.notin_(FUERA_DE_FACTURA))
+    # Las archivadas no se listan: sólo si se las pide por estado o se busca una por ID.
+    elif estado is None and prestacion_id is None:
+        filtros.append(M.estado != FACTURA_ESTADO_ARCHIVADA)
     if cod_obra is not None:
         filtros.append(M.cod_obr == cod_obra)
     if periodo is not None:
@@ -2968,7 +3016,7 @@ async def obtener_prestacion(db: AsyncSession, prestacion_id: int) -> Prestacion
             (DetalleFacturacionCMC.grupo_equipo_id == grupo_id)
             | (DetalleFacturacionCMC.id_detalle_prestaciones == grupo_id),
             DetalleFacturacionCMC.id_detalle_prestaciones != prestacion_id,
-            DetalleFacturacionCMC.estado != "X",
+            DetalleFacturacionCMC.estado.notin_(_estados_fuera_para(row)),
         )
         .order_by(DetalleFacturacionCMC.id_detalle_prestaciones.asc())
     )).scalars().all()
@@ -2984,6 +3032,15 @@ VALIDACION_RECHAZOS = ("rechazada", "pendiente")
 
 def estado_de_ficha(row: DetalleFacturacionCMC, eventos: Sequence[HistorialEventoOut]) -> EstadoFichaOut:
     """La franja de estado de la ficha. `eventos` va del más reciente al más viejo."""
+    if row.estado == FACTURA_ESTADO_ARCHIVADA:
+        archivada = next((e for e in eventos if e.tipo == historial.ARCHIVADA), None)
+        if archivada is None:
+            return EstadoFichaOut(clase="archivada")
+        return EstadoFichaOut(
+            clase="archivada", motivo_texto=archivada.motivo_texto,
+            actor_tipo=archivada.actor_tipo, actor_socio=archivada.actor_socio,
+            actor_nombre=archivada.actor_nombre, ocurrido_en=archivada.ocurrido_en,
+        )
     if row.estado != "X":
         clase = {"A": "vigente", "C": "cerrada"}.get(row.estado or "", "liquidada")
         return EstadoFichaOut(clase=clase)
@@ -3011,6 +3068,62 @@ def estado_de_ficha(row: DetalleFacturacionCMC, eventos: Sequence[HistorialEvent
     return EstadoFichaOut(clase=clase, respuesta_os=respuesta_os)
 
 
+async def registro_de_archivado(db: AsyncSession, factura_id: int) -> Optional[FacturacionArchivo]:
+    """El archivado que sigue en pie (sin desarchivar), si lo hay."""
+    R = FacturacionArchivo
+    return (await db.execute(
+        select(R).where(R.factura_id == factura_id, R.desarchivado_en.is_(None))
+        .order_by(R.id.desc()).limit(1)
+    )).scalar_one_or_none()
+
+
+async def filas_de_archivada(db: AsyncSession, factura_id: int) -> list[DetalleFacturacionCMC]:
+    """Las prestaciones de una factura archivada, según lo anotado al archivarla."""
+    registro = await registro_de_archivado(db, factura_id)
+    if registro is None:
+        return []
+    D, I = DetalleFacturacionCMC, FacturacionArchivoItem
+    return list((await db.execute(
+        select(D).join(I, I.detalle_id == D.id_detalle_prestaciones)
+        .where(I.archivo_id == registro.id)
+        .order_by(D.fecha_practica.asc(), D.id_detalle_prestaciones.asc())
+    )).scalars().all())
+
+
+async def datos_de_archivado(db: AsyncSession, factura_id: int) -> Optional[dict]:
+    """Quién, cuándo y por qué se archivó, para el encabezado de la factura."""
+    registro = await registro_de_archivado(db, factura_id)
+    if registro is None:
+        return None
+    nombres = await _nombres_por_usuario(db, [registro.archivado_por])
+    return {
+        "motivo": registro.motivo,
+        "archivado_por": nombres.get(registro.archivado_por) or registro.archivado_por,
+        "archivado_en": registro.archivado_en,
+    }
+
+
+async def _cabecera_de_fila(
+    db: AsyncSession, row: DetalleFacturacionCMC,
+) -> Optional[FacturacionCMC]:
+    """La factura a la que pertenece la prestación. Una archivada, la que la archivó (puede
+    haber otra hoy con la misma obra social, período y versión); el resto, la vigente."""
+    F, R, I = FacturacionCMC, FacturacionArchivo, FacturacionArchivoItem
+    if row.estado == FACTURA_ESTADO_ARCHIVADA:
+        stmt = (
+            select(F)
+            .join(R, and_(R.factura_id == F.id_prestaciones, R.desarchivado_en.is_(None)))
+            .join(I, I.archivo_id == R.id)
+            .where(I.detalle_id == row.id_detalle_prestaciones)
+        )
+    else:
+        stmt = select(F).where(
+            F.cod_obr == row.cod_obr, F.periodo == row.periodo, F.version == row.version,
+            F.estado != FACTURA_ESTADO_ARCHIVADA,
+        )
+    return (await db.execute(stmt)).scalars().first()
+
+
 async def obtener_prestacion_ficha(
     db: AsyncSession, prestacion_id: int
 ) -> PrestacionFichaOut:
@@ -3034,7 +3147,7 @@ async def obtener_prestacion_ficha(
             select(DetalleFacturacionCMC)
             .where(
                 DetalleFacturacionCMC.grupo_equipo_id == row.grupo_equipo_id,
-                DetalleFacturacionCMC.estado != "X",
+                DetalleFacturacionCMC.estado.notin_(_estados_fuera_para(row)),
             )
             .order_by(DetalleFacturacionCMC.id_detalle_prestaciones.asc())
         )).scalars().all()
@@ -3125,13 +3238,7 @@ async def obtener_prestacion_ficha(
 
     factura = None
     if cod_obr_int is not None:
-        fact_row = (await db.execute(
-            select(FacturacionCMC).where(
-                FacturacionCMC.cod_obr == row.cod_obr,
-                FacturacionCMC.periodo == row.periodo,
-                FacturacionCMC.version == row.version,
-            )
-        )).scalars().first()
+        fact_row = await _cabecera_de_fila(db, row)
         if fact_row is not None:
             factura = FacturaRead.model_validate(fact_row)
             factura.periodo_label = periodo_label(fact_row.periodo)
@@ -3510,7 +3617,7 @@ async def editar_prestacion(
                 select(DetalleFacturacionCMC).where(
                     DetalleFacturacionCMC.grupo_equipo_id == row.id_detalle_prestaciones,
                     DetalleFacturacionCMC.id_detalle_prestaciones != row.id_detalle_prestaciones,
-                    DetalleFacturacionCMC.estado != "X",
+                    DetalleFacturacionCMC.estado.notin_(FUERA_DE_FACTURA),
                 )
             )).scalars().all()
             for integrante in integrantes:
@@ -3591,6 +3698,8 @@ async def marcar_revisado(
     faltantes = [prestacion_id for prestacion_id in ids if prestacion_id not in rows_por_id]
     if faltantes:
         raise HTTPException(404, {"mensaje": "Prestación no encontrada", "ids": faltantes})
+    if any(row.estado == FACTURA_ESTADO_ARCHIVADA for row in rows):
+        raise HTTPException(409, "Las prestaciones de una factura archivada no se pueden auditar.")
 
     # Auditar (o desauditar) la cabecera lo hace también con todo su equipo; un integrante, sólo él.
     cabezas_marcadas = [rows_por_id[i] for i in marcados]
@@ -3644,7 +3753,9 @@ async def publicar_periodo(
     escritura de `publicado` — ver comentario en el modelo."""
     M = DetalleFacturacionCMC
     result = await db.execute(
-        update(M).where(M.cod_obr == cod_obra, M.periodo == periodo).values(publicado=publicado)
+        update(M).where(
+            M.cod_obr == cod_obra, M.periodo == periodo, M.estado != FACTURA_ESTADO_ARCHIVADA,
+        ).values(publicado=publicado)
     )
     await db.commit()
     return result.rowcount or 0
@@ -3655,7 +3766,9 @@ async def listar_periodos_propios(db: AsyncSession, cod_medico: str) -> list[dic
     selector de "Mi recepción". Más reciente primero."""
     M = DetalleFacturacionCMC
     periodos = (await db.execute(
-        select(M.periodo).where(M.cod_med == cod_medico, M.publicado.is_(True), M.estado != "X")
+        select(M.periodo).where(
+            M.cod_med == cod_medico, M.publicado.is_(True), M.estado.notin_(FUERA_DE_FACTURA),
+        )
         .distinct().order_by(M.periodo.desc())
     )).scalars().all()
     return [{"periodo": p, "periodo_label": periodo_label(p)} for p in periodos]
@@ -3734,8 +3847,11 @@ async def autorizacion_existente(
     M, F = DetalleFacturacionCMC, FacturacionCMC
     stmt = (
         select(M.periodo, M.version, func.count(), F.estado)
-        .outerjoin(F, and_(F.cod_obr == M.cod_obr, F.periodo == M.periodo, F.version == M.version))
-        .where(M.cod_obr == cod_obra, M.autorizacion == aut, M.estado != "X")
+        .outerjoin(F, and_(
+            F.cod_obr == M.cod_obr, F.periodo == M.periodo, F.version == M.version,
+            F.estado != FACTURA_ESTADO_ARCHIVADA,
+        ))
+        .where(M.cod_obr == cod_obra, M.autorizacion == aut, M.estado.notin_(FUERA_DE_FACTURA))
         .group_by(M.periodo, M.version, F.estado)
         .order_by(M.periodo.desc(), M.version.desc())
     )
@@ -3752,9 +3868,11 @@ async def _get_factura(
 ) -> Optional[FacturacionCMC]:
     """Cabecera de la **última** versión del par (cod_obr, periodo). Un período puede
     tener varias versiones (original + complementos); todos los gates/cierre operan sobre
-    la de mayor `version`, que es la única que puede estar abierta."""
+    la de mayor `version`, que es la única que puede estar abierta. Las archivadas no
+    cuentan: para cargar, cerrar o complementar es como si no existieran."""
     stmt = select(FacturacionCMC).where(
-        FacturacionCMC.cod_obr == cod_obra, FacturacionCMC.periodo == periodo
+        FacturacionCMC.cod_obr == cod_obra, FacturacionCMC.periodo == periodo,
+        FacturacionCMC.estado != FACTURA_ESTADO_ARCHIVADA,
     ).order_by(FacturacionCMC.version.desc()).limit(1)
     return (await db.execute(stmt)).scalars().first()
 
@@ -3877,7 +3995,7 @@ async def _equipo_de_cabezas(
     cond = [
         M.grupo_equipo_id.in_(cabezas),
         M.id_detalle_prestaciones.notin_(ya),
-        M.estado != "X",
+        M.estado.notin_(FUERA_DE_FACTURA),
         tuple_(M.cod_obr, M.periodo).in_({(r.cod_obr, r.periodo) for r in rows}),
     ]
     if solo_abiertas:
@@ -4372,7 +4490,7 @@ async def carga_por_usuario(
 
     cond = [
         D.origen_carga == ORIGEN_COLEGIO,
-        D.estado != "X",
+        D.estado.notin_(FUERA_DE_FACTURA),
         D.usuario.isnot(None),
         D.usuario != "",
     ]
@@ -4493,7 +4611,10 @@ async def actividad_reciente(
     D = DetalleFacturacionCMC
     # Excluye `usuario` NULL/vacío: filas históricas importadas en bloque del
     # legacy, sin operador real — ver el docstring de `carga_por_usuario`.
-    cond_d = [D.origen_carga == ORIGEN_COLEGIO, D.estado != "X", D.usuario.isnot(None), D.usuario != ""]
+    cond_d = [
+        D.origen_carga == ORIGEN_COLEGIO, D.estado.notin_(FUERA_DE_FACTURA),
+        D.usuario.isnot(None), D.usuario != "",
+    ]
     if periodo:
         cond_d.append(D.periodo == periodo)
     if cod_obra:

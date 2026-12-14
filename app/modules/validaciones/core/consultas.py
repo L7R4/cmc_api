@@ -14,6 +14,7 @@ from app.common.money import quantize_money
 from app.db.models import DetalleFacturacionCMC
 from app.db.models.nomenclador_cmc import NomencladorCMC, Valor
 from app.modules.facturacion import documentacion
+from app.modules.facturacion.estados import ARCHIVADA
 from app.modules.facturacion.service import (
     VALIDACION_RECHAZOS,
     es_honorarios_individuales,
@@ -138,6 +139,7 @@ def _filtro_validaciones(nro_socio: int, obra_social_id: int):
         M.cod_obr == str(obra_social_id),
         M.validacion_estado.is_not(None),
         M.validacion_anulada.is_(False),
+        M.estado != ARCHIVADA,
         or_(M.estado != DETALLE_FUERA_DE_FACTURA, M.validacion_estado.in_(VALIDACION_RECHAZOS)),
     )
 

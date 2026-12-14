@@ -41,6 +41,7 @@ from app.common.money import quantize_money
 from app.db.models import DetalleFacturacionCMC
 from app.db.models.nomenclador_cmc import HistorialPrecioCodigo
 from app.modules.facturacion import historial
+from app.modules.facturacion.estados import FUERA_DE_FACTURA
 from app.modules.facturacion.service import (
     ORIGEN_COLEGIO,
     TIPO_SANATORIO,
@@ -151,7 +152,7 @@ async def _ya_cargadas(db: AsyncSession, ordenes: set[str]) -> dict[tuple[str, s
     filas = (await db.execute(
         select(M.id_detalle_prestaciones, M.periodo, M.autorizacion, M.nro_orden, M.cod_nom).where(
             M.cod_obr == str(NRO_UNNE),
-            M.estado != "X",
+            M.estado.notin_(FUERA_DE_FACTURA),
             or_(M.autorizacion.in_(ordenes), M.nro_orden.in_(ordenes)),
         )
     )).all()

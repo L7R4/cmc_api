@@ -551,6 +551,11 @@ SCOPES_POR_RUTA: dict[tuple[str, str], Scope | tuple[Scope, ...] | _Marca] = {
     ("GET", "/api/facturacion/facturas"): Scope.FACTURACION_LEER,
     ("GET", "/api/facturacion/facturas/{id}/detalle"): Scope.FACTURACION_LEER,
     ("POST", "/api/facturacion/facturas/complemento"): Scope.FACTURACION_COMPLEMENTAR,
+    # Reabrir, archivar y desarchivar: sin permiso propio, van con el de cerrar facturas.
+    ("GET", "/api/facturacion/facturas/{id}/acciones"): Scope.FACTURACION_CERRAR,
+    ("POST", "/api/facturacion/facturas/{id}/reabrir"): Scope.FACTURACION_CERRAR,
+    ("POST", "/api/facturacion/facturas/{id}/archivar"): Scope.FACTURACION_CERRAR,
+    ("POST", "/api/facturacion/facturas/{id}/desarchivar"): Scope.FACTURACION_CERRAR,
     # Exportables (detalle + carátula) de una factura — mismos scopes que el
     # export ya existente de deducciones/cobranzas (`TODOS(..., EXPORT_GENERAR)`).
     ("GET", "/api/facturacion/facturas/{id}/export/detalle.pdf"): TODOS(Scope.FACTURACION_LEER, Scope.EXPORT_GENERAR),

@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.common.money import quantize_money
 from app.db.models import DetalleFacturacionCMC, FacturacionCMC, ListadoMedico
 from app.db.models.medico import ESTADO_ACTIVO
+from app.modules.facturacion.estados import ARCHIVADA, FUERA_DE_FACTURA
 from app.modules.facturacion.service import FACTURA_ESTADOS_CERRADOS
 from app.modules.importaciones.schemas import (
     CandidatoSocio,
@@ -279,6 +280,8 @@ async def ya_cargadas(
             ).where(
                 DetalleFacturacionCMC.cod_obr == str(obra_social_nro),
                 DetalleFacturacionCMC.periodo == periodo,
+                # Las archivadas se pueden volver a importar.
+                DetalleFacturacionCMC.estado != ARCHIVADA,
             )
         )
     ).all()
@@ -303,7 +306,7 @@ async def cargadas_a_mano(
             .where(
                 M.cod_obr == str(obra_social_nro),
                 M.periodo == periodo,
-                M.estado != DETALLE_FUERA_DE_FACTURA,
+                M.estado.notin_(FUERA_DE_FACTURA),
                 or_(M.autorizacion.is_(None), M.autorizacion == ""),
             )
             .group_by(M.cod_med, M.cod_nom)
@@ -343,7 +346,7 @@ async def periodos_disponibles(db: AsyncSession, obra_social_nro: int) -> Period
     filas = (
         await db.execute(
             select(FacturacionCMC.periodo, FacturacionCMC.estado, FacturacionCMC.version)
-            .where(FacturacionCMC.cod_obr == str(obra_social_nro))
+            .where(FacturacionCMC.cod_obr == str(obra_social_nro), FacturacionCMC.estado != ARCHIVADA)
             .order_by(FacturacionCMC.periodo.desc(), FacturacionCMC.version.desc())
         )
     ).all()

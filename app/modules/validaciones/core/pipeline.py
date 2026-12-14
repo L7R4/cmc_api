@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import DetalleFacturacionCMC
 from app.modules.facturacion import documentacion, historial
+from app.modules.facturacion.estados import ARCHIVADA
 from app.modules.facturacion.service import (
     VALIDACION_RECHAZOS,
     _cleanup_factura_si_vacia,
@@ -128,6 +129,8 @@ async def _prestacion_del_socio(
 ) -> DetalleFacturacionCMC:
     fila = await db.get(DetalleFacturacionCMC, prestacion_id)
     if fila is None or fila.validacion_estado is None or fila.validacion_anulada:
+        raise HTTPException(404, "La prestación no existe o ya fue eliminada.")
+    if fila.estado == ARCHIVADA:
         raise HTTPException(404, "La prestación no existe o ya fue eliminada.")
     # La que eliminó el Colegio desde facturación tampoco es del panel: el médico ve las
     # rechazadas (también en X), no las eliminadas.

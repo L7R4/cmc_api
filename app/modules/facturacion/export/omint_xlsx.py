@@ -55,7 +55,7 @@ SQL_FILAS = """
     from detalle_facturacion d
     left join listado_medico m on m.NRO_SOCIO = d.cod_med
     left join guardar_atencion g on g.ID = d.ga_id
-    where d.cod_obr = :os and d.periodo = :periodo and d.estado <> 'X'
+    where d.cod_obr = :os and d.periodo = :periodo and d.estado not in ('X', 'I')
     order by m.NOMBRE,
              coalesce(
                  field(d.tipo_orden, 'C', 'P', 'H', 'S'),

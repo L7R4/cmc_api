@@ -30,6 +30,7 @@ from app.db.models import (
 )
 from app.modules.facturacion import documentacion, service
 from app.modules.facturacion.equipo import CandidatoEquipo, clave_paciente, inferir_equipos
+from app.modules.facturacion.estados import ARCHIVADA, FUERA_DE_FACTURA
 from app.modules.facturacion.export.schemas import ExportOpciones
 
 M = DetalleFacturacionCMC
@@ -174,7 +175,7 @@ async def _equipos_inferidos(db: AsyncSession, factura: FacturacionCMC) -> dict[
     hace si hay algún integrante suelto, y con las columnas mínimas."""
     base = [
         M.cod_obr == factura.cod_obr, M.periodo == factura.periodo,
-        M.version == factura.version, M.estado != "X",
+        M.version == factura.version, M.estado.notin_(FUERA_DE_FACTURA),
     ]
     hay_sueltos = (await db.execute(
         select(M.id_detalle_prestaciones)
@@ -228,7 +229,7 @@ async def obtener_filas_export(
         M.cod_obr == factura.cod_obr,
         M.periodo == factura.periodo,
         M.version == factura.version,
-        M.estado != "X",
+        M.estado.notin_(FUERA_DE_FACTURA),
     ]
     if opciones.fecha_desde is not None:
         condiciones.append(M.fecha_practica >= opciones.fecha_desde)
@@ -263,7 +264,7 @@ async def obtener_filas_export(
         integrantes_virtuales = [m for m, cabeza in virtual.items() if cabeza in grupos_presentes]
         extra_stmt = select(*_COLUMNAS).where(
             M.cod_obr == factura.cod_obr, M.periodo == factura.periodo,
-            M.version == factura.version, M.estado != "X",
+            M.version == factura.version, M.estado.notin_(FUERA_DE_FACTURA),
             or_(
                 M.grupo_equipo_id.in_(grupos_presentes),
                 M.id_detalle_prestaciones.in_(grupos_presentes),  # la cabeza inferida
@@ -301,7 +302,7 @@ async def obtener_filas_export_por_medico(
     condiciones = [
         M.cod_med == cod_medico,
         M.periodo == periodo,
-        M.estado != "X",
+        M.estado.notin_(FUERA_DE_FACTURA),
     ]
     if opciones.fecha_desde is not None:
         condiciones.append(M.fecha_practica >= opciones.fecha_desde)
@@ -426,4 +427,6 @@ async def obtener_factura(db: AsyncSession, factura_id: int) -> FacturacionCMC:
     factura = await db.get(FacturacionCMC, factura_id)
     if factura is None:
         raise HTTPException(404, "Factura no encontrada")
+    if factura.estado == ARCHIVADA:
+        raise HTTPException(409, "La factura está archivada: no se puede exportar.")
     return factura

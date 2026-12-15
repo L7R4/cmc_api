@@ -102,12 +102,12 @@ async def marcar_documentacion(db: AsyncSession, cod_obr: Optional[str], filas: 
     social no tiene la documentación digital habilitada."""
     if not filas or not await documentacion.obra_social_con_documentacion(db, cod_obr):
         return
-    requeridos = await documentacion.codigos_que_requieren(db, cod_obr, list({f.codigo for f in filas}))
+    exigen = await documentacion.exigen_de_una_obra(
+        db, cod_obr, [(f.id, f.codigo, f.grupo_equipo_id) for f in filas],
+    )
     cuentan = await documentacion.contar(db, [f.id for f in filas])
     for f in filas:
-        f.requiere_documentacion = f.codigo in requeridos and not documentacion.es_integrante_de_equipo(
-            f.grupo_equipo_id, f.id,
-        )
+        f.requiere_documentacion = f.id in exigen
         f.documentos = cuentan.get(f.id, 0)
 
 

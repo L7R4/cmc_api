@@ -48,7 +48,8 @@ def buscar(monkeypatch):
             descripcion=f"desc {codigo}", fuente="nm", admitido=True,
         )
 
-    async def _exigen_documentacion(_db, _os, codigos):
+    async def _exigen_documentacion(_db, _os, codigos, cod_med):
+        assert cod_med == 55  # la regla también depende del médico
         return {"070660"} & set(codigos)  # sólo la escleroterapia exige documentación digital
 
     monkeypatch.setattr(consultas, "get_medico", _medico)

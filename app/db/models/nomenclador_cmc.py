@@ -10,7 +10,7 @@ from typing import List, Optional
 
 from sqlalchemy import (
     JSON, DECIMAL, Boolean, Computed, Date, DateTime, Enum, ForeignKey,
-    Index, Integer, String, Text, UniqueConstraint,
+    Index, Integer, String, Text, UniqueConstraint, BigInteger, TIMESTAMP,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
@@ -834,6 +834,12 @@ class CodigoObraSocial(Base):
     requiere_documentacion: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0"
     )
+    # A quién se le pide, si la exige: 'todos', 'solo' a los de `DocumentacionCodigoMedico`, o a
+    # todos 'excepto' esos (ver `facturacion/documentacion.py`).
+    documentacion_alcance: Mapped[str] = mapped_column(
+        Enum("todos", "solo", "excepto", name="nm_cos_doc_alcance_enum"),
+        nullable=False, default="todos", server_default="todos",
+    )
     observacion: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     estado: Mapped[str] = mapped_column(
         Enum("activo", "suspendido", name="nm_cos_estado_enum"),
@@ -852,6 +858,21 @@ class CodigoObraSocial(Base):
         Index("ix_nm_codigo_os_os_codigo", "obra_social_nro", "codigo"),
         Index("ix_nm_codigo_os_nomenclador", "nomenclador_id"),
     )
+
+
+class DocumentacionCodigoMedico(Base):
+    """La lista de médicos de un código en una obra social con `documentacion_alcance` 'solo' o
+    'excepto'. Con 'solo', `desde` dice a partir de qué fecha de carga se le pide."""
+    __tablename__ = "documentacion_codigo_medico"
+    __table_args__ = (Index("ix_documentacion_codigo_medico_socio", "nro_socio"),)
+
+    codigo_os_id: Mapped[int] = mapped_column(
+        ForeignKey("nm_codigo_obra_social.id", ondelete="CASCADE"), primary_key=True, autoincrement=False,
+    )
+    # NRO_SOCIO, como `DetalleFacturacionCMC.cod_med`.
+    nro_socio: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    desde: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, nullable=False, server_default=func.now())
+    agregado_por: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
 
 
 class NomencladorDescripcionLegacy(Base):

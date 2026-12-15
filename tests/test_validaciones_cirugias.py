@@ -126,7 +126,7 @@ def buscar(monkeypatch):
     async def _es_cirugia(_db, codigo, _os):
         return codigo == CIRUGIA
 
-    async def _sin_documentacion(_db, _os, _codigos):
+    async def _sin_documentacion(_db, _os, _codigos, _cod_med):
         return set()
 
     monkeypatch.setattr(consultas, "get_medico", _medico)

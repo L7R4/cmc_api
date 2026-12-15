@@ -61,11 +61,13 @@ async def crear_prestacion(
     # real (token, orden) — no se pide si después no se va a poder grabar.
     await gate_periodo(db, obra.nro, periodo)
 
-    # Documentación digital: si la obra social y el código la exigen, sin archivos no se valida.
+    # Documentación digital: si a este médico se le exige en este código, sin archivos no se valida.
     # Va antes de hablar con la O.S. por lo mismo que el gate de arriba. Los archivos también
     # se verifican acá, por su contenido real.
     infos = await documentacion.validar_archivos(archivos)
-    if not infos and await documentacion.requiere_documentacion(db, obra.nro, payload.codigo):
+    if not infos and await documentacion.requiere_documentacion(
+        db, obra.nro, payload.codigo, medico.NRO_SOCIO,
+    ):
         raise HTTPException(
             422, "Esta prestación exige documentación digital: adjuntá al menos un archivo.",
         )

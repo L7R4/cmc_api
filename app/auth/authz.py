@@ -708,6 +708,9 @@ SCOPES_POR_RUTA: dict[tuple[str, str], Scope | tuple[Scope, ...] | _Marca] = {
     ("PATCH", "/api/codigos_os/{obra_social_nro}/{nomenclador_id}"): Scope.NOMENCLADOR_EDITAR,
     ("POST", "/api/codigos_os/{obra_social_nro}/{nomenclador_id}/suspender"): Scope.NOMENCLADOR_EDITAR,
     ("POST", "/api/codigos_os/{obra_social_nro}/{nomenclador_id}/reactivar"): Scope.NOMENCLADOR_EDITAR,
+    # A quién se le pide la documentación. Las lecturas piden `editar`: `leer` lo tiene el médico.
+    ("GET", "/api/codigos_os/documentacion/socios/{nro_socio}"): Scope.NOMENCLADOR_EDITAR,
+    ("GET", "/api/codigos_os/{obra_social_nro}/{nomenclador_id}/documentacion"): Scope.NOMENCLADOR_EDITAR,
     ("GET", "/api/nomencladores_nivelados/"): Scope.NOMENCLADOR_LEER,
     ("GET", "/api/nomencladores_nivelados/{slug}/codigos"): Scope.NOMENCLADOR_LEER,
     ("PUT", "/api/nomencladores_nivelados/{slug}/especialidades"): Scope.NOMENCLADOR_EDITAR,

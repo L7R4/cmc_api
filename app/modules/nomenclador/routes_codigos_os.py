@@ -10,15 +10,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.deps import get_current_user
 from app.db.database import get_db
-from app.modules.nomenclador import alta_os, service
+from app.modules.nomenclador import alta_os, documentacion_medicos, service
 from app.modules.nomenclador.schemas import (
     AccionCodigosIn,
     AccionCodigosOut,
     AltaCodigosIn,
     AltaCodigosOut,
+    CodigoDelSocioOut,
     CodigoObraSocialOut,
     CodigoObraSocialUpdate,
     CodigosPorOSOut,
+    DocumentacionCodigoOut,
     EstadoCodigoOS,
 )
 
@@ -62,12 +64,27 @@ async def dar_de_alta(
 
 
 @router.post("/acciones", response_model=AccionCodigosOut)
-async def acciones_en_bloque(body: AccionCodigosIn, db: AsyncSession = Depends(get_db)):
+async def acciones_en_bloque(
+    body: AccionCodigosIn, user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
     """La barra de acciones de la tabla: suspender, reactivar, o activar/desactivar la
-    documentación digital en varios códigos de una obra social. Un resultado por código."""
-    out = await alta_os.aplicar_accion(db, body)
+    documentación digital en varios códigos de una obra social (al activarla se indica a quién
+    se le pide). Un resultado por código."""
+    out = await alta_os.aplicar_accion(db, body, str(user.get("nro_socio", "")) or None)
     await db.commit()
     return out
+
+
+# Las dos lecturas de la lista de médicos piden `nomenclador:editar`: `leer` lo tiene el médico.
+@router.get("/documentacion/socios/{nro_socio}", response_model=list[CodigoDelSocioOut])
+async def documentacion_del_socio(nro_socio: int, db: AsyncSession = Depends(get_db)):
+    """En qué códigos de qué obras sociales está nombrado ese socio."""
+    return await documentacion_medicos.codigos_del_socio(db, nro_socio)
+
+
+@router.get("/{obra_social_nro}/{nomenclador_id}/documentacion", response_model=DocumentacionCodigoOut)
+async def documentacion_del_codigo(obra_social_nro: int, nomenclador_id: int, db: AsyncSession = Depends(get_db)):
+    return await alta_os.documentacion_del_par(db, obra_social_nro, nomenclador_id)
 
 
 @router.get("/{obra_social_nro}/{nomenclador_id}", response_model=CodigoObraSocialOut)
@@ -78,11 +95,13 @@ async def obtener_codigo_os(obra_social_nro: int, nomenclador_id: int, db: Async
 @router.patch("/{obra_social_nro}/{nomenclador_id}", response_model=CodigoObraSocialOut)
 async def actualizar_codigo_os(
     obra_social_nro: int, nomenclador_id: int, body: CodigoObraSocialUpdate,
-    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
     """Datos del código en la O.S. y quién lo factura. Se copian también a sus
     variantes de precio activas."""
-    out = await alta_os.actualizar_par(db, obra_social_nro, nomenclador_id, body)
+    out = await alta_os.actualizar_par(
+        db, obra_social_nro, nomenclador_id, body, str(user.get("nro_socio", "")) or None,
+    )
     await db.commit()
     return out
 

@@ -316,8 +316,10 @@ async def buscar_codigos(
                 "motivo": precio.motivo,
             }
         )
-    # Un solo chequeo para todo lo devuelto: qué códigos exigen documentación en esta obra social.
-    exigen = await documentacion.codigos_que_requieren(db, obra_social_id, [s["codigo"] for s in salida])
+    # Un solo chequeo para todo lo devuelto: qué códigos le exigen documentación a este médico.
+    exigen = await documentacion.codigos_que_requieren(
+        db, obra_social_id, [s["codigo"] for s in salida], nro_socio,
+    )
     for s in salida:
         s["requiere_documentacion"] = s["codigo"] in exigen
     return salida

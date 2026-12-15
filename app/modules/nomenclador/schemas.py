@@ -1621,6 +1621,10 @@ class CodigoObraSocialUpdate(BaseModel):
     requiere_autorizacion: Optional[bool] = None
     # El código exige documentación digital en esta obra social (sólo si ella la tiene habilitada).
     requiere_documentacion: Optional[bool] = None
+    # A quién se le pide (ver `nomenclador/documentacion_medicos.py`); la lista va con 'solo' y
+    # 'excepto'. Si no viene el alcance, se conserva el que tenía.
+    documentacion_alcance: Optional[Literal["todos", "solo", "excepto"]] = None
+    documentacion_medicos: Optional[List[int]] = Field(None, max_length=5000)
     cantidad_ayudantes: Optional[int] = Field(None, ge=0)
     observacion: Optional[str] = None
     sin_restriccion_especialidad: Optional[bool] = None
@@ -1663,11 +1667,15 @@ class CodigoPorOSItem(BaseModel):
     especialidades_plantilla: int = 0
     plantilla_sin_restriccion: bool = False
     requiere_documentacion: bool = False
+    documentacion_alcance: Literal["todos", "solo", "excepto"] = "todos"
+    documentacion_medicos: int = 0  # cuántos hay en la lista
 
 
 class CodigosPorOSOut(BaseModel):
     obra_social_nro: int
     documentacion_digital: bool = False
+    # Planes asociados que también la tienen habilitada (para «aplicar también a los planes»).
+    planes_con_documentacion: List[int] = []
     total: int
     page: int
     size: int
@@ -1685,6 +1693,34 @@ class AccionCodigosIn(BaseModel):
     obra_social_nro: int
     nomenclador_ids: List[int] = Field(..., min_length=1, max_length=1000)
     accion: AccionCodigosOS
+    # Con `activar_documentacion`: a quién se le pide. Sobre un código que ya la llevaba, lo cambia.
+    documentacion_alcance: Literal["todos", "solo", "excepto"] = "todos"
+    documentacion_medicos: List[int] = Field(default_factory=list, max_length=5000)
+    incluir_planes: bool = False
+
+
+class MedicoDocumentacionOut(BaseModel):
+    nro_socio: int
+    nombre: Optional[str] = None
+    matricula: Optional[int] = None
+    desde: datetime.datetime
+
+
+class DocumentacionCodigoOut(BaseModel):
+    requiere_documentacion: bool = False
+    alcance: Literal["todos", "solo", "excepto"] = "todos"
+    medicos: List[MedicoDocumentacionOut] = []
+
+
+class CodigoDelSocioOut(BaseModel):
+    obra_social_nro: int
+    obra_social_nombre: str
+    documentacion_digital: bool
+    nomenclador_id: int
+    codigo: str
+    descripcion: Optional[str] = None
+    alcance: Literal["todos", "solo", "excepto"]
+    desde: datetime.datetime
 
 
 class AccionCodigoResultado(BaseModel):
@@ -1692,6 +1728,7 @@ class AccionCodigoResultado(BaseModel):
     codigo: str
     estado: Literal["aplicado", "no_aplica"]
     motivo: Optional[str] = None
+    obra_social_nro: Optional[int] = None
 
 
 class AccionCodigosOut(BaseModel):

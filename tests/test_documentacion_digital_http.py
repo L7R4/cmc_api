@@ -213,3 +213,43 @@ def test_el_medico_sube_sus_documentos_y_no_puede_dejar_la_prestacion_sin_ellos(
         # Otro médico no puede tocar los de este.
         otro = _headers(["validacion:cargar"], sub="999970002", role="medico")
         assert c.get(base, headers=otro).status_code in (403, 404)
+
+
+def test_a_quien_se_le_pide_cada_codigo(app, escenario):
+    editor = _headers(["nomenclador:editar", "nomenclador:leer", "facturacion:leer"])
+    medico = _headers(["nomenclador:leer"], sub=str(NRO_MEDICO), role="medico")
+    con = _conn()
+    with con.cursor() as cur:
+        cur.execute("SELECT nomenclador_id FROM nm_codigo_obra_social WHERE obra_social_nro = %s", (COD_OBRA,))
+        nom_id = cur.fetchone()[0]
+    con.close()
+    par = f"/api/codigos_os/{COD_OBRA}/{nom_id}"
+    cuerpo = {
+        "obra_social_nro": int(COD_OBRA), "nomenclador_ids": [nom_id], "accion": "activar_documentacion",
+        "documentacion_alcance": "excepto", "documentacion_medicos": [NRO_MEDICO],
+    }
+    with TestClient(app, raise_server_exceptions=False) as c:
+        r = c.post("/api/codigos_os/acciones", json=cuerpo, headers=editor)
+        assert r.status_code == 200 and r.json()["aplicados"] == 1, r.text
+        r = c.get(f"{par}/documentacion", headers=editor)
+        assert r.status_code == 200, r.text
+        assert r.json()["alcance"] == "excepto" and [m["nro_socio"] for m in r.json()["medicos"]] == [NRO_MEDICO]
+        r = c.get(f"/api/codigos_os/documentacion/socios/{NRO_MEDICO}", headers=editor)
+        assert r.status_code == 200 and [x["codigo"] for x in r.json()] == [CODIGO], r.text
+        r = c.get(f"/api/codigos_os/?obra_social_nro={COD_OBRA}&q={CODIGO}", headers=editor)
+        fila = r.json()["items"][0]
+        assert (fila["documentacion_alcance"], fila["documentacion_medicos"]) == ("excepto", 1), r.text
+        # El exceptuado no la tiene que mandar: la carga del Colegio ya no se la marca.
+        r = c.get(f"/api/facturacion/facturas/{escenario.factura}/detalle", headers=editor)
+        assert r.json()["prestadores"][0]["prestaciones"][0]["requiere_documentacion"] is False, r.text
+
+        r = c.patch(par, json={"documentacion_alcance": "solo", "documentacion_medicos": []}, headers=editor)
+        assert r.status_code == 422, r.text
+        r = c.patch(par, json={"documentacion_alcance": "todos"}, headers=editor)
+        assert r.status_code == 200, r.text
+        assert c.get(f"{par}/documentacion", headers=editor).json()["medicos"] == []
+
+        # La lista de médicos no la ve el médico.
+        assert c.get(f"{par}/documentacion", headers=medico).status_code == 403
+        assert c.get(f"/api/codigos_os/documentacion/socios/{NRO_MEDICO}", headers=medico).status_code == 403
+        assert c.post("/api/codigos_os/acciones", json=cuerpo, headers=medico).status_code == 403

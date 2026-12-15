@@ -34,11 +34,13 @@ from app.db.models.nomenclador_cmc import (
     Valor,
     ValorEspecialidad,
 )
-from app.modules.nomenclador import service
+from app.modules.catalogs.familia_padron import codigos_de_familia
+from app.modules.nomenclador import documentacion_medicos, service
 from app.modules.nomenclador.schemas import (
     AccionCodigoResultado,
     AccionCodigosIn,
     AccionCodigosOut,
+    DocumentacionCodigoOut,
     AltaCodigoItem,
     AltaCodigoResultado,
     AltaCodigosIn,
@@ -318,15 +320,22 @@ async def sincronizar_par_desde_valor(db: AsyncSession, valor: Valor) -> None:
 
 async def actualizar_par(
     db: AsyncSession, obra_social_nro: int, nomenclador_id: int, cambios: CodigoObraSocialUpdate,
+    usuario: Optional[str] = None,
 ) -> CodigoObraSocialOut:
     par = await get_par(db, obra_social_nro, nomenclador_id)
     if par is None:
         raise HTTPException(404, "El código no está dado de alta en esta obra social")
     datos = cambios.model_dump(exclude_unset=True)
-    if datos.get("requiere_documentacion"):
+    requiere, alcance = datos.get("requiere_documentacion"), datos.get("documentacion_alcance")
+    if requiere or (alcance and requiere is None):
         await _exigir_os_con_documentacion(db, obra_social_nro)
-    if "requiere_documentacion" in datos:
-        par.requiere_documentacion = bool(datos["requiere_documentacion"])
+        if alcance:
+            nros = await documentacion_medicos.validar_medicos(db, alcance, datos.get("documentacion_medicos") or [])
+            await documentacion_medicos.guardar(db, par, alcance, nros, usuario)
+        else:
+            par.requiere_documentacion = True
+    elif requiere is False:
+        await documentacion_medicos.quitar(db, par)
     for campo in ("descripcion", "categoria", "complejidad", "requiere_autorizacion",
                   "cantidad_ayudantes", "observacion"):
         if campo in datos:
@@ -402,14 +411,17 @@ async def _exigir_os_con_documentacion(db: AsyncSession, obra_social_nro: int) -
 
 
 async def _aplicar_accion_uno(
-    db: AsyncSession, obra_social_nro: int, nomenclador_id: int, accion: str, os_con_doc: bool,
+    db: AsyncSession, obra_social_nro: int, nomenclador_id: int, body: AccionCodigosIn,
+    os_con_doc: bool, nros: list[int], usuario: Optional[str],
 ) -> AccionCodigoResultado:
     nom = await db.get(NomencladorCMC, nomenclador_id)
     codigo = nom.codigo if nom else "?"
+    accion = body.accion
 
     def res(estado: str, motivo: Optional[str] = None) -> AccionCodigoResultado:
         return AccionCodigoResultado(
             nomenclador_id=nomenclador_id, codigo=codigo, estado=estado, motivo=motivo,
+            obra_social_nro=obra_social_nro,
         )
 
     par = await get_par(db, obra_social_nro, nomenclador_id)
@@ -427,28 +439,61 @@ async def _aplicar_accion_uno(
     elif accion == "activar_documentacion":
         if not os_con_doc:
             return res("no_aplica", "La obra social no tiene la documentación digital habilitada")
-        if par.requiere_documentacion:
-            return res("no_aplica", "Ya llevaba documentación digital")
-        par.requiere_documentacion = True
+        if not await documentacion_medicos.guardar(db, par, body.documentacion_alcance, nros, usuario):
+            return res("no_aplica", "Ya estaba así")
     else:  # desactivar_documentacion
         if not par.requiere_documentacion:
             return res("no_aplica", "No llevaba documentación digital")
-        par.requiere_documentacion = False
+        await documentacion_medicos.quitar(db, par)
     await db.flush()
     return res("aplicado")
 
 
-async def aplicar_accion(db: AsyncSession, body: AccionCodigosIn) -> AccionCodigosOut:
+async def _planes_con_documentacion(db: AsyncSession, obra_social_nro: int) -> list[int]:
+    """Los otros planes de la familia que también trabajan con documentación digital."""
+    otros = [n for n in await codigos_de_familia(db, obra_social_nro) if n != obra_social_nro]
+    if not otros:
+        return []
+    return list((await db.execute(
+        select(ObrasSociales.NRO_OBRASOCIAL).where(
+            ObrasSociales.NRO_OBRASOCIAL.in_(otros), ObrasSociales.documentacion_digital.is_(True),
+        ).order_by(ObrasSociales.NRO_OBRASOCIAL)
+    )).scalars().all())
+
+
+async def aplicar_accion(
+    db: AsyncSession, body: AccionCodigosIn, usuario: Optional[str] = None,
+) -> AccionCodigosOut:
     """Aplica una acción a cada código elegido, cada uno en su propio savepoint (uno que no
     corresponde no deshace los demás). No hace commit."""
-    os_con_doc = await _os_con_documentacion(db, body.obra_social_nro)
+    obras = [body.obra_social_nro]
+    nros: list[int] = []
+    if body.accion == "activar_documentacion":
+        nros = await documentacion_medicos.validar_medicos(
+            db, body.documentacion_alcance, body.documentacion_medicos,
+        )
+    if body.incluir_planes and body.accion in ("activar_documentacion", "desactivar_documentacion"):
+        obras += await _planes_con_documentacion(db, body.obra_social_nro)
     resultados: list[AccionCodigoResultado] = []
-    for nid in dict.fromkeys(body.nomenclador_ids):
-        async with db.begin_nested():
-            resultados.append(await _aplicar_accion_uno(db, body.obra_social_nro, nid, body.accion, os_con_doc))
+    for os_nro in obras:
+        os_con_doc = await _os_con_documentacion(db, os_nro)
+        for nid in dict.fromkeys(body.nomenclador_ids):
+            async with db.begin_nested():
+                resultados.append(await _aplicar_accion_uno(db, os_nro, nid, body, os_con_doc, nros, usuario))
     return AccionCodigosOut(
         accion=body.accion, aplicados=sum(1 for r in resultados if r.estado == "aplicado"),
         resultados=resultados,
+    )
+
+
+async def documentacion_del_par(db: AsyncSession, obra_social_nro: int, nomenclador_id: int) -> DocumentacionCodigoOut:
+    par = await get_par(db, obra_social_nro, nomenclador_id)
+    if par is None:
+        raise HTTPException(404, "El código no está dado de alta en esta obra social")
+    return DocumentacionCodigoOut(
+        requiere_documentacion=bool(par.requiere_documentacion),
+        alcance=par.documentacion_alcance,
+        medicos=await documentacion_medicos.lista_de(db, par.id),
     )
 
 
@@ -487,6 +532,7 @@ async def listar_por_os(
             P.sin_restriccion_especialidad, func.coalesce(esp_os.c.n, 0).label("esp_os"),
             func.coalesce(esp_pl.c.n, 0).label("esp_pl"), N.sin_restriccion_especialidad.label("pl_sr"),
             func.coalesce(P.requiere_documentacion, False).label("req_doc"),
+            P.id.label("par_id"), func.coalesce(P.documentacion_alcance, "todos").label("alcance_doc"),
         )
         .select_from(N)
         .outerjoin(P, and_(P.nomenclador_id == N.id, P.obra_social_nro == obra_social_nro))
@@ -524,9 +570,12 @@ async def listar_por_os(
     filas = (await db.execute(
         filtrado.order_by(sub.c.codigo).offset((page - 1) * size).limit(size)
     )).all()
+    en_lista = await documentacion_medicos.contar(db, [f.par_id for f in filas if f.par_id is not None])
+    con_doc = await _os_con_documentacion(db, obra_social_nro)
     return CodigosPorOSOut(
         obra_social_nro=obra_social_nro, total=total, page=page, size=size, conteos=conteos,
-        documentacion_digital=await _os_con_documentacion(db, obra_social_nro),
+        documentacion_digital=con_doc,
+        planes_con_documentacion=await _planes_con_documentacion(db, obra_social_nro) if con_doc else [],
         items=[
             CodigoPorOSItem(
                 nomenclador_id=f.id, codigo=f.codigo, descripcion_colegio=f.descripcion,
@@ -535,6 +584,7 @@ async def listar_por_os(
                 especialidades_os=f.esp_os, especialidades_plantilla=f.esp_pl,
                 plantilla_sin_restriccion=bool(f.pl_sr),
                 requiere_documentacion=bool(f.req_doc),
+                documentacion_alcance=f.alcance_doc, documentacion_medicos=en_lista.get(f.par_id, 0),
             )
             for f in filas
         ],

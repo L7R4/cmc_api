@@ -110,17 +110,17 @@ async def _escenario(db, *, habilitada=True, exige=True):
 @pytest.mark.asyncio
 async def test_la_exige_solo_si_la_obra_social_y_el_codigo_estan_marcados(s):
     par, _ = await _escenario(s)
-    assert await documentacion.requiere_documentacion(s, OS, par.codigo) is True
+    assert await documentacion.requiere_documentacion(s, OS, par.codigo, "1084") is True
 
     par.requiere_documentacion = False  # la obra social sí, el código no
     await s.flush()
-    assert await documentacion.requiere_documentacion(s, OS, par.codigo) is False
+    assert await documentacion.requiere_documentacion(s, OS, par.codigo, "1084") is False
 
     par.requiere_documentacion = True
     (await s.execute(select(ObrasSociales).where(ObrasSociales.NRO_OBRASOCIAL == OS))).scalar_one().documentacion_digital = False
     await s.flush()  # el código sí, la obra social no
-    assert await documentacion.requiere_documentacion(s, OS, par.codigo) is False
-    assert await documentacion.codigos_que_requieren(s, OS, [par.codigo]) == set()
+    assert await documentacion.requiere_documentacion(s, OS, par.codigo, "1084") is False
+    assert await documentacion.codigos_que_requieren(s, OS, [par.codigo], "1084") == set()
 
 
 # ── Guardado ─────────────────────────────────────────────────────────────────

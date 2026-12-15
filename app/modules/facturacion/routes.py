@@ -293,12 +293,17 @@ async def precio_nomenclador(
     codigo: str = Query(...),
     fecha: Optional[datetime.date] = Query(None),
     via: str = Query("T", description="T = tradicional, L = laparoscópica"),
+    prestacion_id: Optional[int] = Query(
+        None, description="Al editar: la documentación se decide con su fecha de carga",
+    ),
     db: AsyncSession = Depends(get_db),
 ):
     medico = await service.check_medico_activo(db, cod_medico)
     fecha = service.fecha_para_precio(fecha)
     precio = await service.resolver_precio(db, cod_obra, medico, codigo, fecha, via=via, con_admision_via=True)
-    precio.requiere_documentacion = await documentacion.requiere_documentacion(db, cod_obra, codigo)
+    precio.requiere_documentacion = await documentacion.requiere_documentacion(
+        db, cod_obra, codigo, cod_medico, prestacion_id,
+    )
     return precio
 
 

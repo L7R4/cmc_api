@@ -3,7 +3,10 @@
 Una prestación puede llevar varios archivos (orden, bono, ticket…) en
 `detalle_facturacion_documento`. Cuándo los EXIGE sale de dos marcas que tienen que estar
 activas a la vez: `obras_sociales.documentacion_digital` y
-`nm_codigo_obra_social.requiere_documentacion`.
+`nm_codigo_obra_social.requiere_documentacion`. A quién, lo dice cada código
+(`documentacion_alcance`): a todos los médicos, 'solo' a los de su lista
+(`documentacion_codigo_medico`, en lo cargado desde que se los agregó) o a todos 'excepto' los de
+la lista (ésos quedan liberados también en lo ya cargado).
 
 Quién los sube: el médico desde la integración (obligatorio si corresponde) o el Colegio
 desde facturación (opcional: queda «falta» y se completa después). Los archivos viven bajo
@@ -15,6 +18,7 @@ Ningún helper de acá hace commit: corre dentro de la transacción de quien lla
 escriben a disco devuelven lo escrito para que, si el commit falla, el que llama pueda
 limpiarlo con `borrar_archivos`.
 """
+import datetime
 import os
 import uuid
 from dataclasses import dataclass
@@ -27,7 +31,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.files import UPLOAD_ROOT
 from app.common.uploads import UploadInfo, validate_upload
-from app.db.models import CodigoObraSocial, DetalleDocumento, DetalleFacturacionCMC, ObrasSociales
+from app.db.models import (
+    CodigoObraSocial,
+    DetalleDocumento,
+    DetalleFacturacionCMC,
+    DocumentacionCodigoMedico,
+    ObrasSociales,
+)
 from app.modules.facturacion import historial
 
 # Formatos que entran al PDF de la factura: las fotos se convierten en página.
@@ -37,6 +47,8 @@ MAX_POR_PRESTACION = 15
 
 NO_APLICA, FALTA, COMPLETA = "no_aplica", "falta", "completa"
 ORIGENES = ("medico", "colegio")
+
+TODOS, SOLO, EXCEPTO = "todos", "solo", "excepto"
 
 
 @dataclass(frozen=True)
@@ -60,29 +72,106 @@ async def obra_social_con_documentacion(db: AsyncSession, cod_obr) -> bool:
     )).scalar())
 
 
-async def codigos_que_requieren(db: AsyncSession, cod_obr, codigos: Sequence[str]) -> set[str]:
-    """De estos códigos, los que exigen documentación en esa obra social. Vacío si la obra
-    social no la tiene habilitada."""
+async def _codigos_marcados(db: AsyncSession, cod_obr, codigos) -> dict[str, tuple[int, str]]:
+    """De estos códigos, los que la llevan en esa obra social → (id del par, alcance)."""
     if not codigos or not await obra_social_con_documentacion(db, cod_obr):
-        return set()
+        return {}
     filas = await db.execute(
-        select(CodigoObraSocial.codigo).where(
+        select(CodigoObraSocial.codigo, CodigoObraSocial.id, CodigoObraSocial.documentacion_alcance).where(
             CodigoObraSocial.obra_social_nro == int(cod_obr),
             CodigoObraSocial.codigo.in_(set(codigos)),
             CodigoObraSocial.requiere_documentacion.is_(True),
         )
     )
-    return {c for (c,) in filas.all()}
+    return {codigo: (par_id, alcance or TODOS) for codigo, par_id, alcance in filas.all()}
 
 
-async def requiere_documentacion(db: AsyncSession, cod_obr, codigo: Optional[str]) -> bool:
+async def _listas(
+    db: AsyncSession, marcados: dict[str, tuple[int, str]],
+) -> dict[int, dict[int, datetime.datetime]]:
+    """id del par → {nro de socio: desde}, de los que no son para todos."""
+    ids = [par_id for par_id, alcance in marcados.values() if alcance != TODOS]
+    if not ids:
+        return {}
+    listas: dict[int, dict[int, datetime.datetime]] = {}
+    for f in (await db.execute(
+        select(DocumentacionCodigoMedico).where(DocumentacionCodigoMedico.codigo_os_id.in_(ids))
+    )).scalars().all():
+        listas.setdefault(f.codigo_os_id, {})[f.nro_socio] = f.desde
+    return listas
+
+
+def _le_toca(alcance: str, lista: dict, cod_med, cargada: Optional[datetime.datetime]) -> bool:
+    """`cargada`: cuándo se cargó la prestación; None = se está cargando ahora."""
+    if alcance == TODOS:
+        return True
+    try:
+        socio = int(cod_med)
+    except (TypeError, ValueError):
+        socio = None
+    if alcance == EXCEPTO:
+        return socio not in lista
+    desde = lista.get(socio)
+    return desde is not None and (cargada is None or cargada >= desde)
+
+
+async def codigos_que_requieren(db: AsyncSession, cod_obr, codigos: Sequence[str], cod_med) -> set[str]:
+    """De estos códigos, los que le exigen documentación a ese médico en esa obra social, en una
+    prestación que se cargue ahora."""
+    marcados = await _codigos_marcados(db, cod_obr, codigos)
+    listas = await _listas(db, marcados)
+    return {
+        codigo for codigo, (par_id, alcance) in marcados.items()
+        if _le_toca(alcance, listas.get(par_id, {}), cod_med, None)
+    }
+
+
+async def requiere_documentacion(
+    db: AsyncSession, cod_obr, codigo: Optional[str], cod_med, prestacion_id: Optional[int] = None,
+) -> bool:
+    """`prestacion_id`: la prestación ya existe y cuenta su fecha de carga (alcance 'solo')."""
     if not codigo:
         return False
-    return codigo in await codigos_que_requieren(db, cod_obr, [codigo])
+    marcados = await _codigos_marcados(db, cod_obr, [codigo])
+    if codigo not in marcados:
+        return False
+    par_id, alcance = marcados[codigo]
+    cargada = None
+    if prestacion_id is not None and alcance == SOLO:
+        cargada = (await db.execute(
+            select(DetalleFacturacionCMC.created)
+            .where(DetalleFacturacionCMC.id_detalle_prestaciones == prestacion_id)
+        )).scalar()
+    return _le_toca(alcance, (await _listas(db, marcados)).get(par_id, {}), cod_med, cargada)
 
 
 async def exige(db: AsyncSession, detalle: DetalleFacturacionCMC) -> bool:
-    return await requiere_documentacion(db, detalle.cod_obr, detalle.cod_nom)
+    return await requiere_documentacion(
+        db, detalle.cod_obr, detalle.cod_nom, detalle.cod_med, detalle.id_detalle_prestaciones,
+    )
+
+
+async def exigen_de_una_obra(
+    db: AsyncSession, cod_obr, filas: Sequence[tuple[int, Optional[str], Optional[int]]],
+) -> set[int]:
+    """De estas prestaciones de una obra social —(id, código, grupo_equipo_id)—, los ids de las
+    que exigen documentación. El equipo de una cirugía no cuenta: la exige su cabeza."""
+    marcados = await _codigos_marcados(db, cod_obr, {c for _, c, _ in filas if c})
+    candidatas = {i: c for i, c, g in filas if c in marcados and not es_integrante_de_equipo(g, i)}
+    exigen = set(candidatas)
+    # Las de códigos que no son para todos dependen del médico y de cuándo se cargaron.
+    restringidas = [i for i, c in candidatas.items() if marcados[c][1] != TODOS]
+    if restringidas:
+        listas = await _listas(db, marcados)
+        M = DetalleFacturacionCMC
+        for i, cod_med, cargada in (await db.execute(
+            select(M.id_detalle_prestaciones, M.cod_med, M.created)
+            .where(M.id_detalle_prestaciones.in_(restringidas))
+        )).all():
+            par_id, alcance = marcados[candidatas[i]]
+            if not _le_toca(alcance, listas.get(par_id, {}), cod_med, cargada):
+                exigen.discard(i)
+    return exigen
 
 
 # ── Lectura ───────────────────────────────────────────────────────────────────
@@ -313,20 +402,17 @@ def es_integrante_de_equipo(grupo_equipo_id, propio_id) -> bool:
 
 
 async def exigen_en_bloque(db: AsyncSession, filas: Sequence[DetalleFacturacionCMC]) -> set[int]:
-    """Ids de las prestaciones (de estas filas) cuyo código exige documentación en su obra social.
-    El equipo de una cirugía no cuenta: la exige su cabeza."""
-    por_os: dict[str, set[str]] = {}
+    """Ids de las prestaciones (de estas filas) que exigen documentación, sean de una o varias
+    obras sociales."""
+    por_os: dict[str, list[tuple[int, Optional[str], Optional[int]]]] = {}
     for f in filas:
-        if f.cod_nom:
-            por_os.setdefault(str(f.cod_obr), set()).add(f.cod_nom)
-    requeridos: dict[str, set[str]] = {}
-    for os_nro, codigos in por_os.items():
-        requeridos[os_nro] = await codigos_que_requieren(db, os_nro, list(codigos))
-    return {
-        f.id_detalle_prestaciones for f in filas
-        if f.cod_nom in requeridos.get(str(f.cod_obr), set())
-        and not es_integrante_de_equipo(f.grupo_equipo_id, f.id_detalle_prestaciones)
-    }
+        por_os.setdefault(str(f.cod_obr), []).append(
+            (f.id_detalle_prestaciones, f.cod_nom, f.grupo_equipo_id)
+        )
+    exigen: set[int] = set()
+    for os_nro, grupo in por_os.items():
+        exigen |= await exigen_de_una_obra(db, os_nro, grupo)
+    return exigen
 
 
 def doc_out(d: DetalleDocumento) -> dict:

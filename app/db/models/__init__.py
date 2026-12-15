@@ -51,7 +51,7 @@ from app.db.models.nomenclador_cmc import (
     Homologador, Galeno, GalenoPlantilla, Valor, ValorComponente,
     HistorialPrecioCodigo, ValorDocumento,
     NomencladorNacional, ValorEspecialidad, NomencladorDescripcionLegacy,
-    NomencladorPlantillaEspecialidad, CodigoObraSocial,
+    NomencladorPlantillaEspecialidad, CodigoObraSocial, DocumentacionCodigoMedico,
     NomencladorNivelado, NomencladorNiveladoCodigo, NomencladorNivel,
 )
 # Datos del propio Colegio (CUIT, CBU, teléfonos, casillas de correo).
@@ -117,7 +117,7 @@ __all__ = [
     "Homologador", "Galeno", "GalenoPlantilla", "Valor", "ValorComponente",
     "HistorialPrecioCodigo", "ValorDocumento",
     "NomencladorNacional", "ValorEspecialidad", "NomencladorDescripcionLegacy",
-    "NomencladorPlantillaEspecialidad", "CodigoObraSocial",
+    "NomencladorPlantillaEspecialidad", "CodigoObraSocial", "DocumentacionCodigoMedico",
     "NomencladorNivelado", "NomencladorNiveladoCodigo", "NomencladorNivel",
     # datos institucionales del Colegio
     "Institucion", "InstitucionTelefono", "InstitucionEmail",

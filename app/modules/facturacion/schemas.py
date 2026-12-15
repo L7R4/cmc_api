@@ -405,6 +405,9 @@ class AutorizacionExistente(BaseModel):
 class PrestacionRead(BaseModel):
     id: int = Field(..., alias="id_detalle_prestaciones")
     periodo: str
+    # Versión de la factura en la que está la fila: 1 = original, >1 = complementaria.
+    # Con esto el formulario de edición sabe que no debe ofrecer el período.
+    version: Optional[int] = None
     # El MÉDICO que cobra — siempre un médico real, aun bajo clínica (la clínica va en
     # `cod_clinica`). Para precargar el formulario de edición: si viene `cod_clinica`,
     # el selector de prestador va con la clínica y éste es el "médico ejecutor".

@@ -3395,9 +3395,20 @@ async def editar_prestacion(
         # campos porque el precio, el `tipo` y el `nomenclador_id` están scoped por OS: todo
         # lo que sigue debe ver ya el `cod_obr`/`periodo` nuevos.
         cambia_ubicacion = (
-            ("cod_obra_social" in data and data["cod_obra_social"] != row.cod_obr)
+            # `cod_obr` vuelve como int de la base y el front manda el código como texto:
+            # comparar tal cual daba "cambió" en toda edición (y re-etiquetaba la fila).
+            ("cod_obra_social" in data and str(data["cod_obra_social"]) != str(row.cod_obr))
             or ("periodo" in data and data["periodo"] != row.periodo)
         )
+        if cambia_ubicacion and (row.version or 1) > 1:
+            # Una prestación de una complementaria vive en el período/OS de esa
+            # complementaria: el formulario de edición no los ofrece. Para llevarla a otro
+            # período está "mover período", que la re-etiqueta con la versión del destino.
+            raise HTTPException(
+                409,
+                "Esta prestación está en una factura complementaria: no se puede cambiar su "
+                "obra social ni su período desde la edición.",
+            )
         if cambia_ubicacion:
             nuevo_cod_obra = data.get("cod_obra_social", row.cod_obr)
             nuevo_periodo = data.get("periodo", row.periodo)

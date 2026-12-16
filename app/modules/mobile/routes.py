@@ -324,6 +324,7 @@ async def tabla_valores(
         codigo=codigo,
         especialidades=especialidades,
         orden="codigo",
+        via="T",
         page=1,
         size=5,
         db=db,

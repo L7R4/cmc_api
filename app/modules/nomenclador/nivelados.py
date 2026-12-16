@@ -52,7 +52,7 @@ from app.db.models.nomenclador_cmc import (
     ValorComponente,
     ValorEspecialidad,
 )
-from app.modules.nomenclador import alta_os, motor_nomenclador as motor, service
+from app.modules.nomenclador import alta_os, motor_nomenclador as motor, service, service_vias
 from app.modules.nomenclador.schemas import (
     ComponenteNNSugeridoOut,
     ComponentesNNSugeridosOut,
@@ -127,6 +127,7 @@ async def listar(db: AsyncSession) -> list[NomencladorNiveladoOut]:
             galeno_codigo=n.galeno_codigo or g_codigo, galeno_nombre=g_nombre,
             galeno_gastos_codigo=n.galeno_gastos_codigo, tipo=n.tipo, niveles=n.niveles,
             especialidades=sorted(n.especialidades or []),
+            recargo_laparoscopia=n.recargo_laparoscopia,
             total_codigos=total, por_nivel=por_nivel, con_unidades=con_unidades,
         ))
     return out
@@ -170,6 +171,16 @@ def _codigo_out(c: NomencladorNiveladoCodigo, nom: NomencladorCMC) -> NiveladoCo
 
 
 # ─── Edición ─────────────────────────────────────────────────────────────────
+
+async def actualizar_recargo_laparoscopia(db: AsyncSession, slug: str, porcentaje: Decimal) -> Decimal:
+    """Recargo (%) de la vía laparoscópica de un nomenclador de 10 niveles. Rige para lo
+    que se cotice de ahora en más; no toca las prestaciones ya cargadas. No hace commit."""
+    n = await _get(db, slug)
+    if n.tipo != "nivelado" or n.niveles != service_vias.NIVELES_RECARGO:
+        raise HTTPException(409, "Sólo los nomencladores de 10 niveles tienen recargo por vía laparoscópica.")
+    n.recargo_laparoscopia = porcentaje
+    return porcentaje
+
 
 async def actualizar_especialidades(db: AsyncSession, slug: str, especialidades: list[int]) -> list[int]:
     """Define a qué especialidades se aplica el nomenclador. Vacío = todas las del código."""

@@ -20,6 +20,8 @@ from app.modules.nomenclador.schemas import (
     NiveladoEscalaOut,
     NiveladoEspecialidadesIn,
     NiveladoEstadoOsOut,
+    NiveladoRecargoIn,
+    NiveladoRecargoOut,
     NomencladorDeCodigoOut,
     NomencladorNiveladoOut,
     RecalcularNiveladoIn,
@@ -49,6 +51,16 @@ async def actualizar_especialidades_nivelado(
     ids = await nivelados.actualizar_especialidades(db, slug, body.especialidades)
     await db.commit()
     return NiveladoEspecialidadesIn(especialidades=ids)
+
+
+@router.put("/{slug}/recargo_laparoscopia", response_model=NiveladoRecargoOut)
+async def actualizar_recargo_laparoscopia_nivelado(
+    slug: str, body: NiveladoRecargoIn, db: AsyncSession = Depends(get_db),
+):
+    """Recargo (%) de la vía laparoscópica (nomencladores de 10 niveles)."""
+    porcentaje = await nivelados.actualizar_recargo_laparoscopia(db, slug, body.recargo_laparoscopia)
+    await db.commit()
+    return NiveladoRecargoOut(recargo_laparoscopia=porcentaje)
 
 
 @router.get("/{slug}/escala", response_model=NiveladoEscalaOut)

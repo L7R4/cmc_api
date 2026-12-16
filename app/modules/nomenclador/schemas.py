@@ -1838,9 +1838,19 @@ class NomencladorNiveladoOut(BaseModel):
     niveles: int
     # ID_COLEGIO_ESPE a las que se aplica; vacío = todas las del código.
     especialidades: List[int] = []
+    # % de la vía laparoscópica (sólo 10 niveles).
+    recargo_laparoscopia: Optional[float] = None
     total_codigos: int
     por_nivel: dict[int, int]
     con_unidades: int
+
+
+class NiveladoRecargoIn(BaseModel):
+    recargo_laparoscopia: Decimal = Field(..., ge=0, le=100, max_digits=5, decimal_places=2)
+
+
+class NiveladoRecargoOut(BaseModel):
+    recargo_laparoscopia: float
 
 
 class NiveladoEspecialidadesIn(BaseModel):

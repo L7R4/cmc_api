@@ -721,6 +721,7 @@ SCOPES_POR_RUTA: dict[tuple[str, str], Scope | tuple[Scope, ...] | _Marca] = {
     ("GET", "/api/nomencladores_nivelados/por_codigo"): Scope.NOMENCLADOR_LEER,
     ("GET", "/api/nomencladores_nivelados/{slug}/escala"): Scope.NOMENCLADOR_LEER,
     ("PUT", "/api/nomencladores_nivelados/{slug}/escala"): Scope.NOMENCLADOR_EDITAR,
+    ("PUT", "/api/nomencladores_nivelados/{slug}/recargo_laparoscopia"): Scope.NOMENCLADOR_EDITAR,
     ("GET", "/api/nomencladores_nivelados/{slug}/estado_os"): Scope.NOMENCLADOR_LEER,
     ("POST", "/api/nomencladores_nivelados/{slug}/recalcular"): Scope.NOMENCLADOR_MASIVO,
     # Etapa 2 — plantilla de especialidades + ficha del código
@@ -773,6 +774,8 @@ SCOPES_POR_RUTA: dict[tuple[str, str], Scope | tuple[Scope, ...] | _Marca] = {
     ("POST", "/api/valores_nm/importar_fijos/previsualizar"): Scope.NOMENCLADOR_MASIVO,
     ("POST", "/api/valores_nm/importar_fijos/aplicar"): Scope.NOMENCLADOR_MASIVO,
     ("POST", "/api/valores_nm/importar_fijos/replicar"): Scope.NOMENCLADOR_MASIVO,
+    ("POST", "/api/valores_nm/copiar_os/previsualizar"): Scope.NOMENCLADOR_MASIVO,
+    ("POST", "/api/valores_nm/copiar_os/aplicar"): Scope.NOMENCLADOR_MASIVO,
     ("POST", "/api/valores_nm/replicar_a_obras_sociales"): Scope.NOMENCLADOR_MASIVO,
     ("POST", "/api/valores_nm/replicar_estructura"): Scope.NOMENCLADOR_MASIVO,
     ("POST", "/api/valores_nm/revertir_ultima_actualizacion"): Scope.NOMENCLADOR_MASIVO,

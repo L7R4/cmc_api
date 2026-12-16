@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 from decimal import Decimal
 from typing import List, Optional
@@ -23,6 +24,9 @@ from app.modules.nomenclador.schemas import (
 )
 
 router = APIRouter()
+
+# Filas de tabla_valores que se arman seguidas antes de devolverle el turno al event loop.
+_ITEMS_POR_TURNO = 50
 
 
 def _componentes_from_snapshot(snapshot: list) -> list:
@@ -247,55 +251,6 @@ async def tabla_valores(
     """
     fecha_ref = fecha or datetime.date.today()
 
-    async def _build_item(h: HistorialPrecioCodigo) -> TablaValoresItem:
-        nom = await db.get(NomencladorCMC, h.nomenclador_id)
-        valor = await db.get(Valor, h.valores_id)
-
-        componentes = [
-            ComponenteLookupOut(
-                componente_id=item.get("componente_id"),
-                concepto=item["concepto"],
-                tipo=item["tipo"],
-                galeno_id=item.get("galeno_id"),
-                galeno_codigo=item.get("galeno_codigo"),
-                galeno_nivel=item.get("galeno_nivel"),
-                cantidad=Decimal(item["cantidad"]),
-                valor_unitario=Decimal(item["valor_unitario"]),
-                subtotal=Decimal(item["subtotal"]),
-            )
-            for item in h.componentes_snapshot
-        ]
-        precio_total = h.precio_total
-        via_aplicada = service_vias.VIA_TRADICIONAL
-        try:
-            componentes, precio_total, _nivel = await service_vias.ajustar_componentes_por_via(
-                db, h.obra_social_nro, componentes, via,
-            )
-            via_aplicada = via
-        except service_vias.ViaNoAplicableError:
-            pass  # código no elegible para laparoscopía → queda con el precio tradicional
-
-        legacy = None
-        if nom is not None and not (valor and valor.descripcion and valor.descripcion.strip()):
-            mapa = await service.descripciones_legacy(db, {(nom.codigo, h.obra_social_nro)})
-            legacy = mapa.get((nom.codigo, h.obra_social_nro))
-
-        return TablaValoresItem(
-            nomenclador_id=h.nomenclador_id,
-            codigo=nom.codigo if nom else str(h.nomenclador_id),
-            origen=h.origen,
-            especialidad_id_colegio=h.especialidad_id_colegio,
-            descripcion=service.descripcion_efectiva(valor, legacy),
-            nivel=valor.nivel if valor else None,
-            por_presupuesto=bool(valor and valor.por_presupuesto),
-            sin_restriccion_especialidad=bool(valor and valor.sin_restriccion_especialidad),
-            precio_total=precio_total,
-            vigencia_desde=h.vigencia_desde,
-            vigencia_hasta=h.vigencia_hasta,
-            componentes=[c.model_dump(mode="json") for c in componentes],
-            via_aplicada=via_aplicada,
-        )
-
     base_filters = [
         HistorialPrecioCodigo.obra_social_nro == obra_social_nro,
         HistorialPrecioCodigo.vigencia_desde <= fecha_ref,
@@ -312,12 +267,25 @@ async def tabla_valores(
 
     # Traemos todas las variantes vigentes (más reciente primero para desempatar) y
     # colapsamos en Python: la elección por peso depende del perfil del médico.
+    # Sólo las columnas que deciden variante y orden, con el código por JOIN: esto corre
+    # en cada página sobre toda la O.S. (miles de filas), y traer acá el JSON de
+    # componentes es lo que hacía lento el endpoint. Lo pesado se lee después, y sólo
+    # para las filas de la página.
     stmt = (
-        select(HistorialPrecioCodigo)
+        select(
+            HistorialPrecioCodigo.id,
+            HistorialPrecioCodigo.nomenclador_id,
+            HistorialPrecioCodigo.origen,
+            HistorialPrecioCodigo.especialidad_id_colegio,
+            HistorialPrecioCodigo.vigencia_desde,
+            HistorialPrecioCodigo.precio_total,
+            NomencladorCMC.codigo,
+        )
+        .outerjoin(NomencladorCMC, NomencladorCMC.id == HistorialPrecioCodigo.nomenclador_id)
         .where(*base_filters)
-        .order_by(HistorialPrecioCodigo.vigencia_desde.desc())
+        .order_by(HistorialPrecioCodigo.vigencia_desde.desc(), HistorialPrecioCodigo.id.desc())
     )
-    filas = (await db.execute(stmt)).scalars().all()
+    filas = (await db.execute(stmt)).all()
 
     # Perfil del médico: orden de slots (principal = índice 0 = mejor rank).
     especialidades = especialidades or []
@@ -341,7 +309,7 @@ async def tabla_valores(
             ).distinct()
         )).scalars().all())
 
-    def _aplicable(fila: HistorialPrecioCodigo) -> bool:
+    def _aplicable(fila) -> bool:
         # NN siempre entra en juego. NE con especialidad solo aplica si se pasó el
         # perfil del médico y este la posee; NE sin especialidad, si el código es sin
         # restricción en esta OS (aplica a cualquier perfil, incluso sin especialidades).
@@ -351,7 +319,7 @@ async def tabla_valores(
             return bool(especialidades) and fila.especialidad_id_colegio in slot_rank
         return True
 
-    def _orden_variante(fila: HistorialPrecioCodigo):
+    def _orden_variante(fila):
         # Menor gana: prioridad de origen (NE>NN) → match de especialidad por orden
         # de slots → vigencia más reciente como desempate final.
         rank = (
@@ -362,7 +330,7 @@ async def tabla_valores(
         return (prioridad_origen(fila.origen), rank, -fila.vigencia_desde.toordinal())
 
     # Una sola fila elegida por código (nomenclador_id).
-    elegidas: dict[int, HistorialPrecioCodigo] = {}
+    elegidas: dict = {}
     for fila in filas:
         if not _aplicable(fila):
             continue
@@ -372,19 +340,118 @@ async def tabla_valores(
 
     seleccion = list(elegidas.values())
 
-    # Orden final + paginación a nivel de código (ya colapsado).
+    # Orden final + paginación a nivel de código (ya colapsado). El orden por código es
+    # el de Python (no el de la collation de MySQL), por eso no se pagina en SQL.
     if orden == "valor":
         seleccion.sort(key=lambda h: h.precio_total, reverse=True)
     else:
-        codigos: dict[int, str] = {}
-        for h in seleccion:
-            nom = await db.get(NomencladorCMC, h.nomenclador_id)
-            codigos[h.nomenclador_id] = nom.codigo if nom else str(h.nomenclador_id)
-        seleccion.sort(key=lambda h: codigos[h.nomenclador_id])
+        seleccion.sort(
+            key=lambda h: h.codigo if h.codigo is not None else str(h.nomenclador_id)
+        )
 
     inicio = (page - 1) * size
     pagina = seleccion[inicio : inicio + size]
-    return [await _build_item(h) for h in pagina]
+    return await _armar_items(db, obra_social_nro, pagina, via, fecha_ref)
+
+
+async def _armar_items(
+    db: AsyncSession, obra_social_nro: int, pagina: list, via: str, fecha: datetime.date,
+) -> List[TablaValoresItem]:
+    """Las filas de la página, leyendo en bloque lo que necesitan (historial completo,
+    valor y descripción legacy): la cantidad de consultas no crece con la página."""
+    if not pagina:
+        return []
+
+    historiales = {
+        h.id: h
+        for h in (
+            await db.execute(
+                select(HistorialPrecioCodigo).where(
+                    HistorialPrecioCodigo.id.in_([f.id for f in pagina])
+                )
+            )
+        ).scalars()
+    }
+    # Columnas sueltas y no la entidad: `Valor.componentes` es selectin y acá no se usa.
+    valores = {
+        v.id: v
+        for v in (
+            await db.execute(
+                select(
+                    Valor.id,
+                    Valor.descripcion,
+                    Valor.nivel,
+                    Valor.por_presupuesto,
+                    Valor.sin_restriccion_especialidad,
+                    Valor.nomenclador_nivelado_id,
+                ).where(Valor.id.in_({h.valores_id for h in historiales.values()}))
+            )
+        ).all()
+    }
+
+    sin_descripcion = set()
+    for f in pagina:
+        valor = valores.get(historiales[f.id].valores_id)
+        if f.codigo is not None and not (
+            valor and valor.descripcion and valor.descripcion.strip()
+        ):
+            sin_descripcion.add((f.codigo, obra_social_nro))
+    legacy = (
+        await service.descripciones_legacy(db, sin_descripcion) if sin_descripcion else {}
+    )
+
+    memo_galenos: dict = {}  # la vía L consulta los mismos galenos para cientos de códigos
+    items: List[TablaValoresItem] = []
+    for i, f in enumerate(pagina):
+        if i and i % _ITEMS_POR_TURNO == 0:
+            await asyncio.sleep(0)  # armar 500 filas es CPU: no acaparar el event loop
+
+        h = historiales[f.id]
+        valor = valores.get(h.valores_id)
+        componentes = [
+            ComponenteLookupOut(
+                componente_id=item.get("componente_id"),
+                concepto=item["concepto"],
+                tipo=item["tipo"],
+                galeno_id=item.get("galeno_id"),
+                galeno_codigo=item.get("galeno_codigo"),
+                galeno_nivel=item.get("galeno_nivel"),
+                cantidad=Decimal(item["cantidad"]),
+                valor_unitario=Decimal(item["valor_unitario"]),
+                subtotal=Decimal(item["subtotal"]),
+            )
+            for item in h.componentes_snapshot
+        ]
+        precio_total = h.precio_total
+        via_aplicada = service_vias.VIA_TRADICIONAL
+        try:
+            componentes, precio_total, _nivel = await service_vias.ajustar_componentes_por_via(
+                db, h.obra_social_nro, componentes, via, fecha=fecha,
+                nomenclador_nivelado_id=valor.nomenclador_nivelado_id if valor else None,
+                memo=memo_galenos,
+            )
+            via_aplicada = via
+        except service_vias.ViaNoAplicableError:
+            pass  # código no elegible para laparoscopía → queda con el precio tradicional
+
+        items.append(TablaValoresItem(
+            nomenclador_id=h.nomenclador_id,
+            codigo=f.codigo if f.codigo is not None else str(h.nomenclador_id),
+            origen=h.origen,
+            especialidad_id_colegio=h.especialidad_id_colegio,
+            descripcion=service.descripcion_efectiva(
+                valor, legacy.get((f.codigo, obra_social_nro))
+            ),
+            nivel=valor.nivel if valor else None,
+            por_presupuesto=bool(valor and valor.por_presupuesto),
+            sin_restriccion_especialidad=bool(valor and valor.sin_restriccion_especialidad),
+            precio_total=precio_total,
+            vigencia_desde=h.vigencia_desde,
+            vigencia_hasta=h.vigencia_hasta,
+            componentes=[c.model_dump(mode="json") for c in componentes],
+            via_aplicada=via_aplicada,
+        ))
+    return items
 
 
 @router.get("/evolucion_precios", response_model=List[EvolucionPrecioItem])

@@ -48,7 +48,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.money import quantize_money
 from app.db.models.cmc_facturacion import DetalleFacturacionCMC
-from app.db.models.nomenclador_cmc import HistorialPrecioCodigo, MedicoCodigoHabilitado
+from app.db.models.nomenclador_cmc import Galeno, HistorialPrecioCodigo, MedicoCodigoHabilitado
 from app.modules.facturacion import historial, service
 from app.modules.nomenclador import service as service_nm, service_vias
 
@@ -173,7 +173,7 @@ class CacheCotizacion:
     Una factura grande repite mucho médico + código (Sancor 09/2026: 3.116 filas,
     719 combinaciones), y cada cotización son ~10 consultas. La fecha sólo cambia
     el resultado cuando cruza un corte de vigencia —del precio
-    (`nm_historial_precio_codigo`) o de una habilitación por médico
+    (`nm_historial_precio_codigo`), de un galeno (`nm_galenos`) o de una habilitación por médico
     (`nm_medico_codigo_habilitado`)— o cuando es futura, así que dos fechas entre
     los mismos cortes cotizan igual: la clave usa el *tramo*, no la fecha.
 
@@ -204,6 +204,14 @@ class CacheCotizacion:
         )).all():
             if desde is not None:
                 cortes.append(desde)
+            if hasta is not None:
+                cortes.append(hasta + un_dia)
+        # La vía laparoscópica se cotiza con el galeno vigente a la fecha.
+        for desde, hasta in (await db.execute(
+            select(Galeno.vigencia_desde, Galeno.vigencia_hasta)
+            .where(Galeno.obra_social_nro == os_nro).distinct()
+        )).all():
+            cortes.append(desde)
             if hasta is not None:
                 cortes.append(hasta + un_dia)
         return cls(cortes)

@@ -129,13 +129,20 @@ async def rotar_refresh(
       3. un `jti` vencido según la base, no solo según el `exp` del JWT;
       4. un `jti` **ya rotado**, que es la señal de robo. Ahí no alcanza con
          rechazar esta request: se cierra toda la cadena del usuario.
+
+    La excepción al 4 es la ventana de gracia (`REFRESH_GRACE_SECONDS`): un `jti`
+    rotado hace instantes, cuyo sucesor sigue sin usarse, es casi siempre un
+    navegador que no llegó a recibir la respuesta (request cortado, worker
+    reiniciado) o dos refresh a la vez. Se le devuelve **el mismo sucesor** —no
+    se abre otra sesión—, así que si fuera una copia robada, el próximo que rote
+    deja al otro afuera y el reuso se detecta igual.
     """
     if not jti_viejo:
         raise SesionInvalida("refresh_sin_jti")
 
-    fila = (
-        await db.execute(select(RefreshToken).where(RefreshToken.jti == jti_viejo))
-    ).scalar_one_or_none()
+    # Con lock: dos refresh simultáneos con el mismo token se hacen uno atrás del
+    # otro, y el segundo ve la rotación del primero en vez de abrir otra sesión.
+    fila = await _fila_bloqueada(db, jti_viejo)
 
     if fila is None:
         raise SesionInvalida("refresh_desconocido")
@@ -144,6 +151,16 @@ async def rotar_refresh(
         raise SesionInvalida("refresh_de_otro_usuario")
 
     if fila.revoked_at is not None:
+        sucesor = await _sucesor_en_gracia(db, fila)
+        if sucesor is not None:
+            jti_sucesor = sucesor.jti
+            await db.commit()  # solo suelta los locks: no se escribió nada
+            log.info(
+                "refresh repetido dentro de la ventana de gracia: user_id=%s jti=%s",
+                medico.ID, jti_viejo,
+            )
+            return create_refresh_token(sub=str(medico.NRO_SOCIO), jti=jti_sucesor)
+
         # Reuso. No se puede saber si el que llegó tarde es el atacante o el
         # dueño, así que se cierran las dos: el dueño sabe su contraseña.
         log.warning(
@@ -174,15 +191,64 @@ async def rotar_refresh(
     return create_refresh_token(sub=str(medico.NRO_SOCIO), jti=nuevo)
 
 
+async def _fila_bloqueada(db: AsyncSession, jti: str) -> RefreshToken | None:
+    """La sesión de un `jti`, con `FOR UPDATE`: además de bloquearla, lee lo último
+    confirmado y no la foto de la transacción en curso."""
+    return (
+        await db.execute(
+            select(RefreshToken).where(RefreshToken.jti == jti).with_for_update()
+        )
+    ).scalar_one_or_none()
+
+
+async def _sucesor_en_gracia(db: AsyncSession, fila: RefreshToken) -> RefreshToken | None:
+    """El sucesor de una sesión rotada hace instantes, si todavía se puede entregar.
+
+    `None` —y el que llama sigue como ante cualquier reuso— si la sesión no se
+    revocó por rotación, si pasó la ventana, o si el sucesor ya no está vivo
+    (se usó, se cerró con logout, cambió la contraseña...).
+    """
+    ventana = timedelta(seconds=settings.REFRESH_GRACE_SECONDS)
+    if (
+        ventana <= timedelta(0)
+        or fila.revoked_reason != "rotacion"
+        or not fila.replaced_by
+        or fila.revoked_at is None
+        or _ahora() - fila.revoked_at > ventana
+    ):
+        return None
+
+    sucesor = await _fila_bloqueada(db, fila.replaced_by)
+    if (
+        sucesor is None
+        or sucesor.user_id != fila.user_id
+        or sucesor.revoked_at is not None
+        or sucesor.expires_at <= _ahora()
+    ):
+        return None
+    return sucesor
+
+
 # ── Baja ─────────────────────────────────────────────────────────────────────
 
 async def revocar_por_jti(db: AsyncSession, jti: str | None, *, motivo: Motivo) -> None:
-    """Cierra una sesión puntual. Es lo que hace el logout."""
+    """Cierra una sesión puntual. Es lo que hace el logout.
+
+    Si el logout llega con un token recién rotado (el navegador no recibió el
+    nuevo), se cierra también el sucesor: si no, la ventana de gracia dejaría
+    volver a entrar con el token que se acaba de cerrar.
+    """
     if not jti:
         return
+    cerrar = [jti]
+    fila = await _fila_bloqueada(db, jti)
+    if fila is not None:
+        sucesor = await _sucesor_en_gracia(db, fila)
+        if sucesor is not None:
+            cerrar.append(sucesor.jti)
     await db.execute(
         update(RefreshToken)
-        .where(RefreshToken.jti == jti, RefreshToken.revoked_at.is_(None))
+        .where(RefreshToken.jti.in_(cerrar), RefreshToken.revoked_at.is_(None))
         .values(revoked_at=_ahora(), revoked_reason=motivo)
     )
     await db.commit()

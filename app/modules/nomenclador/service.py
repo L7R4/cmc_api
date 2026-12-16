@@ -2682,9 +2682,14 @@ async def lookup_precio(
         for item in historial.componentes_snapshot
     ]
 
+    # La regla de la vía es la que regía a la fecha de práctica, igual que el precio.
+    contexto_via = {
+        "fecha": fecha,
+        "nomenclador_nivelado_id": valor.nomenclador_nivelado_id if valor else None,
+    }
     try:
         componentes_out, precio_total, nivel_cotizado = await service_vias.ajustar_componentes_por_via(
-            db, obra_social_nro, componentes_out, via,
+            db, obra_social_nro, componentes_out, via, **contexto_via,
         )
     except service_vias.ViaNoAplicableError as e:
         raise LookupError(e.message, e.status_code)
@@ -2697,6 +2702,7 @@ async def lookup_precio(
             try:
                 await service_vias.ajustar_componentes_por_via(
                     db, obra_social_nro, componentes_out, service_vias.VIA_LAPAROSCOPICA,
+                    **contexto_via,
                 )
                 admite_laparoscopia = True
             except service_vias.ViaNoAplicableError:

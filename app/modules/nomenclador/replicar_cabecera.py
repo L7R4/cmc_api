@@ -72,6 +72,19 @@ def _lotes(items: list, n: int = LOTE):
 
 # ─── Galenos ─────────────────────────────────────────────────────────────────
 
+def galeno_para(g: Galeno, dest: int, vigencia: Optional[datetime.date] = None) -> Galeno:
+    """El galeno `g` para la obra social `dest`; sin `vigencia`, con la del original."""
+    return Galeno(
+        obra_social_nro=dest, codigo=g.codigo, nombre=g.nombre, nivel=g.nivel,
+        vigencia_desde=vigencia or g.vigencia_desde,
+        vigencia_hasta=None if vigencia else g.vigencia_hasta,
+        valor_unitario=g.valor_unitario,
+        unidades_honorarios=g.unidades_honorarios,
+        unidades_ayudante=g.unidades_ayudante, unidades_gastos=g.unidades_gastos,
+        precio_por_nivel=g.precio_por_nivel,
+        activo=True, visible=g.visible, observacion=g.observacion,
+    )
+
 async def copiar_galenos(db: AsyncSession, cab: int, dest: int) -> ReplicacionPasoOut:
     """Los galenos vigentes de la cabecera, con su vigencia desde."""
     try:
@@ -86,14 +99,7 @@ async def copiar_galenos(db: AsyncSession, cab: int, dest: int) -> ReplicacionPa
             }
             nuevos = [g for g in filas if (g.codigo, g.nivel, g.vigencia_desde) not in ya]
             for g in nuevos:
-                db.add(Galeno(
-                    obra_social_nro=dest, codigo=g.codigo, nombre=g.nombre, nivel=g.nivel,
-                    vigencia_desde=g.vigencia_desde, vigencia_hasta=g.vigencia_hasta,
-                    valor_unitario=g.valor_unitario,
-                    unidades_honorarios=g.unidades_honorarios,
-                    unidades_ayudante=g.unidades_ayudante, unidades_gastos=g.unidades_gastos,
-                    activo=True, visible=g.visible, observacion=g.observacion,
-                ))
+                db.add(galeno_para(g, dest))
             await db.flush()
         return _paso("galenos", len(nuevos), 0, [], ya_existian=len(filas) - len(nuevos))
     except Exception as e:  # noqa: BLE001 — se informa, no corta el alta
@@ -101,6 +107,18 @@ async def copiar_galenos(db: AsyncSession, cab: int, dest: int) -> ReplicacionPa
 
 
 # ─── Códigos dados de alta ───────────────────────────────────────────────────
+
+def fila_par(p: CodigoObraSocial, dest: int, usuario: Optional[str]) -> dict:
+    """Las columnas del alta `p` para darla en `dest`. La documentación digital no va acá:
+    depende de que la obra social destino la tenga habilitada (ver `copiar_os`)."""
+    return {
+        "obra_social_nro": dest, "nomenclador_id": p.nomenclador_id, "codigo": p.codigo,
+        "descripcion": p.descripcion, "categoria": p.categoria,
+        "complejidad": p.complejidad, "requiere_autorizacion": p.requiere_autorizacion,
+        "cantidad_ayudantes": p.cantidad_ayudantes,
+        "sin_restriccion_especialidad": p.sin_restriccion_especialidad,
+        "observacion": p.observacion, "estado": p.estado, "creado_por": usuario,
+    }
 
 async def _copiar_habilitaciones(db: AsyncSession, cab: int, dest: int, codigos: set[str]) -> int:
     """Quién factura: las especialidades habilitadas en la cabecera para esos códigos y que la
@@ -146,17 +164,7 @@ async def copiar_codigos(
             )).scalars())
             nuevos = [p for p in pares if p.nomenclador_id not in ya]
             for lote in _lotes(nuevos):
-                await db.execute(insert(CodigoObraSocial), [
-                    {
-                        "obra_social_nro": dest, "nomenclador_id": p.nomenclador_id, "codigo": p.codigo,
-                        "descripcion": p.descripcion, "categoria": p.categoria,
-                        "complejidad": p.complejidad, "requiere_autorizacion": p.requiere_autorizacion,
-                        "cantidad_ayudantes": p.cantidad_ayudantes,
-                        "sin_restriccion_especialidad": p.sin_restriccion_especialidad,
-                        "observacion": p.observacion, "estado": p.estado, "creado_por": usuario,
-                    }
-                    for p in lote
-                ])
+                await db.execute(insert(CodigoObraSocial), [fila_par(p, dest, usuario) for p in lote])
             await _copiar_habilitaciones(db, cab, dest, {p.codigo for p in nuevos})
         return _paso("codigos", len(nuevos), 0, [], ya_existian=len(pares) - len(nuevos))
     except Exception as e:  # noqa: BLE001
@@ -240,6 +248,42 @@ async def copiar_nivelados(
 
 # ─── Valores ─────────────────────────────────────────────────────────────────
 
+def componentes_para(
+    comps: list[ValorComponente], galenos_origen: dict, galenos_dest: dict,
+) -> tuple[list[dict], Optional[str]]:
+    """La ecuación para la obra social destino: lo fijo igual, lo calculable con el galeno del
+    destino del mismo (código, nivel). `galenos_origen`: id → (código, nivel);
+    `galenos_dest`: (código, nivel) → id. Devuelve (componentes, galeno que falta o None)."""
+    out: list[dict] = []
+    for c in comps:
+        gid = c.galeno_id
+        if gid is not None:
+            clave = galenos_origen.get(gid)
+            gid = galenos_dest.get(clave) if clave else None
+            if gid is None:
+                return [], clave[0] if clave else f"id {c.galeno_id}"
+        out.append({
+            "concepto": c.concepto, "galeno_id": gid, "cantidad": c.cantidad,
+            "valor_unitario": c.valor_unitario, "orden": c.orden, "observacion": c.observacion,
+        })
+    return out, None
+
+
+def fila_valor(v: Valor, dest: int, vigencia: Optional[datetime.date] = None) -> dict:
+    """Las columnas del precio `v` para `dest`; sin `vigencia`, con la del original."""
+    return {
+        "obra_social_nro": dest, "nomenclador_id": v.nomenclador_id, "origen": v.origen,
+        "codigo": v.codigo, "descripcion": v.descripcion, "nivel": v.nivel,
+        "complejidad": v.complejidad, "categoria": v.categoria,
+        "requiere_autorizacion": v.requiere_autorizacion,
+        "especialidad_id_colegio": v.especialidad_id_colegio,
+        "sin_restriccion_especialidad": v.sin_restriccion_especialidad,
+        "por_presupuesto": v.por_presupuesto, "cantidad_ayudantes": v.cantidad_ayudantes,
+        "coseguro": v.coseguro, "vigencia_desde": vigencia or v.vigencia_desde,
+        "nomenclador_nivelado_id": v.nomenclador_nivelado_id,
+        "observacion": v.observacion,
+    }
+
 async def copiar_valores(db: AsyncSession, cab: int, dest: int) -> ReplicacionPasoOut:
     """Los precios activos de la cabecera. Un precio calculable usa el galeno de la derivada con
     el mismo código y nivel; si no lo tiene, se omite."""
@@ -289,34 +333,13 @@ async def copiar_valores(db: AsyncSession, cab: int, dest: int) -> ReplicacionPa
 
                 filas = []
                 for v in lote:
-                    comps, falta = [], None
-                    for c in comps_por_valor.get(v.id, []):
-                        gid = c.galeno_id
-                        if gid is not None:
-                            clave = cab_galeno.get(gid)
-                            gid = dest_galeno.get(clave) if clave else None
-                            if gid is None:
-                                falta = clave[0] if clave else f"id {c.galeno_id}"
-                                break
-                        comps.append({
-                            "concepto": c.concepto, "galeno_id": gid, "cantidad": c.cantidad,
-                            "valor_unitario": c.valor_unitario, "orden": c.orden,
-                            "observacion": c.observacion,
-                        })
+                    comps, falta = componentes_para(
+                        comps_por_valor.get(v.id, []), cab_galeno, dest_galeno,
+                    )
                     if falta is not None:
                         sin_galeno[falta] = sin_galeno.get(falta, 0) + 1
                         continue
-                    filas.append(({
-                        "obra_social_nro": dest, "nomenclador_id": v.nomenclador_id, "origen": v.origen,
-                        "codigo": v.codigo, "descripcion": v.descripcion, "nivel": v.nivel,
-                        "complejidad": v.complejidad, "categoria": v.categoria,
-                        "requiere_autorizacion": v.requiere_autorizacion,
-                        "especialidad_id_colegio": v.especialidad_id_colegio,
-                        "sin_restriccion_especialidad": v.sin_restriccion_especialidad,
-                        "por_presupuesto": v.por_presupuesto, "cantidad_ayudantes": v.cantidad_ayudantes,
-                        "coseguro": v.coseguro, "vigencia_desde": v.vigencia_desde,
-                        "observacion": v.observacion,
-                    }, comps))
+                    filas.append((fila_valor(v, dest), comps))
                     codigos_creados.add(v.codigo)
                 if filas:
                     await service.persistir_valores_en_bloque(db, filas, motivo="replicacion")

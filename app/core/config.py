@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     # si `pool_recycle` alcanza (ver app/db/database.py).
     DB_POOL_PRE_PING: bool = True
     REFRESH_DAYS: int = 15
+    # Cuánto después de rotar un refresh se lo sigue aceptando (devolviendo su
+    # sucesor) en vez de tratarlo como robado: cubre el navegador que no recibió la
+    # respuesta y los refresh simultáneos. 0 = sin gracia.
+    REFRESH_GRACE_SECONDS: int = 60
     
     COOKIE_SAMESITE: str
     COOKIE_SECURE: bool = False  

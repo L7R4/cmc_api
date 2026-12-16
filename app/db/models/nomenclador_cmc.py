@@ -318,6 +318,9 @@ class NomencladorNivelado(Base):
     nombre: Mapped[str] = mapped_column(String(120), nullable=False)
     galeno_grupo: Mapped[str] = mapped_column(String(100), nullable=False)
     niveles: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Recargo (%) de la vía laparoscópica, sólo en los de 10 niveles (los de 7 suben de
+    # nivel). Ver `service_vias`.
+    recargo_laparoscopia: Mapped[Optional[Decimal]] = mapped_column(DECIMAL(5, 2), nullable=True)
     # 'nivelado' (Cirugía adulto 7/10, infantil, FASGO, Urología…) | 'nacional' (el
     # Nomenclador Nacional: unidades por código en `nm_nomenclador_nacional` y galeno
     # asignado por rango de código — ver service._RANGOS_*). Un único registro 'nacional'.
